@@ -65,6 +65,29 @@ func UnwrapStore(s DoltStorage) DoltStorage {
 	return s
 }
 
+// RunCreateInTransaction fires the tracked hooks only after the working-set
+// write is confirmed, even when a history commit could not be recorded.
+func (h *HookFiringStore) RunCreateInTransaction(ctx context.Context, fn func(Transaction) (string, error)) (CreateTxOutcome, error) {
+	store, ok := h.inner.(CreateTransactor)
+	if !ok {
+		return CreateTxOutcome{}, errors.New("store does not support transactional create")
+	}
+	if h.runner == nil {
+		return store.RunCreateInTransaction(ctx, fn)
+	}
+	var tracked *hookTrackingTransaction
+	outcome, err := store.RunCreateInTransaction(ctx, func(tx Transaction) (string, error) {
+		tracked = &hookTrackingTransaction{Transaction: tx}
+		return fn(tracked)
+	})
+	if err == nil && outcome.CommitUncertain == nil && tracked != nil {
+		for _, hook := range tracked.pending {
+			h.fireHook(hook.event, hook.issue)
+		}
+	}
+	return outcome, err
+}
+
 // ── Issue mutations ─────────────────────────────────────────────────
 
 // CreateIssue creates an issue and fires on_create plus synthetic on_update
@@ -533,6 +556,11 @@ func (t *hookTrackingTransaction) AddDependencyWithOptions(ctx context.Context, 
 		return err
 	}
 	if issue, err := dependencySnapshot(ctx, dep.IssueID, t.Transaction.GetIssue, t.Transaction.GetDependencyRecords); err == nil {
+		// SQL-server transaction GetIssue reads only the issue row.
+		// Match the store-level dependency hook's hydrated snapshot.
+		if labels, err := t.Transaction.GetLabels(ctx, dep.IssueID); err == nil {
+			issue.Labels = labels
+		}
 		t.pending = append(t.pending, pendingHook{hooks.EventUpdate, issue})
 	}
 	return nil

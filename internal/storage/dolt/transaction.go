@@ -43,11 +43,26 @@ func (t *doltTransaction) CreateIssueImport(ctx context.Context, issue *types.Is
 // record the tracked tables in Dolt history.
 func (s *DoltStore) RunInTransaction(ctx context.Context, commitMsg string, fn func(tx storage.Transaction) error) error {
 	return s.withRetry(ctx, func() error {
-		return s.runDoltTransaction(ctx, commitMsg, fn)
+		return s.runDoltTransaction(ctx, func(tx storage.Transaction) (string, error) {
+			return commitMsg, fn(tx)
+		}, nil)
 	})
 }
 
-func (s *DoltStore) runDoltTransaction(ctx context.Context, commitMsg string, fn func(tx storage.Transaction) error) error {
+// RunCreateInTransaction separates SQL publication from version history so
+// neither an uncertain COMMIT nor a history error can replay a create.
+func (s *DoltStore) RunCreateInTransaction(ctx context.Context, fn func(storage.Transaction) (string, error)) (storage.CreateTxOutcome, error) {
+	var outcome storage.CreateTxOutcome
+	err := s.withSerializationRetry(ctx, func() error {
+		return s.runDoltTransaction(ctx, func(tx storage.Transaction) (string, error) {
+			id, err := fn(tx)
+			return "bd: create " + id, err
+		}, &outcome)
+	})
+	return outcome, err
+}
+
+func (s *DoltStore) runDoltTransaction(ctx context.Context, fn func(storage.Transaction) (string, error), create *storage.CreateTxOutcome) error {
 	// Pin the connection through SQL COMMIT and selective version staging.
 	// Staging on a different session can pick up stale or unrelated changes
 	// (GH#2455).
@@ -86,16 +101,26 @@ func (s *DoltStore) runDoltTransaction(ctx context.Context, commitMsg string, fn
 	// is_blocked projection. Those writes must share the SQL transaction with
 	// regular mutations, even though wisp-only changes do not trigger staging.
 	tx := &doltTransaction{tx: sqlTx, store: s}
-	if err := fn(tx); err != nil {
+	commitMsg, err := fn(tx)
+	if err != nil {
 		return err
 	}
 
 	// Publish the working set before calling DOLT_ADD/DOLT_COMMIT. Do not
 	// move version publication into the generic SQL transaction (#hq-3paz0m).
 	if err := sqlTx.Commit(); err != nil {
+		if create != nil && !isSerializationError(err) {
+			create.CommitUncertain = err
+			return nil
+		}
 		return fmt.Errorf("sql commit: %w", err)
 	}
-	return versioncontrolops.StageAndCommit(ctx, conn, tx.dirty.DirtyTables(), commitMsg, s.commitAuthorString())
+	err = versioncontrolops.StageAndCommit(ctx, conn, tx.dirty.DirtyTables(), commitMsg, s.commitAuthorString())
+	if create != nil {
+		create.HistoryWarning = err
+		return nil
+	}
+	return err
 }
 
 // isDoltNothingToCommit returns true if the error indicates there were no

@@ -613,6 +613,10 @@ func (s *DoltStore) withReadTx(ctx context.Context, fn func(tx *sql.Tx) error) e
 }
 
 func (s *DoltStore) withRetryTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	return s.withSerializationRetry(ctx, func() error { return s.withWriteTx(ctx, fn) })
+}
+
+func (s *DoltStore) withSerializationRetry(ctx context.Context, op func() error) error {
 	bo := backoff.NewExponentialBackOff()
 	bo.InitialInterval = 25 * time.Millisecond
 	bo.MaxElapsedTime = 5 * time.Second
@@ -620,7 +624,7 @@ func (s *DoltStore) withRetryTx(ctx context.Context, fn func(tx *sql.Tx) error) 
 		bo.MaxElapsedTime = 15 * time.Second
 	}
 	return backoff.Retry(func() error {
-		err := s.withWriteTx(ctx, fn)
+		err := op()
 		if err != nil && isSerializationError(err) {
 			doltMetrics.serializationErrors.Add(ctx, 1)
 			return err // retryable

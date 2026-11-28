@@ -156,7 +156,7 @@ func gatherCreateInput(cmd *cobra.Command, args []string) createInput {
 	if len(labelAlias) > 0 {
 		in.labels = append(in.labels, labelAlias...)
 	}
-	in.deps, _ = cmd.Flags().GetStringSlice("deps")
+	in.deps = createDependencyArgs(cmd)
 
 	in.repoOverride, _ = cmd.Flags().GetString("repo")
 	in.repoOverrideSet = cmd.Flags().Changed("repo")
@@ -250,7 +250,7 @@ func gatherCreateInput(cmd *cobra.Command, args []string) createInput {
 var singleIssueOnlyFlags = []string{
 	"title",
 	"id", "parent", "no-inherit-labels",
-	"deps", "waits-for", "waits-for-gate",
+	"deps", "discovered-from", "waits-for", "waits-for-gate",
 	"type", "priority", "assignee", "external-ref", "spec-id",
 	"description", "body", "message", "body-file", "description-file", "stdin",
 	"design", "design-file", "acceptance", "notes", "append-notes",
