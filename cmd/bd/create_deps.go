@@ -4,10 +4,25 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/spf13/cobra"
 	"github.com/steveyegge/beads/internal/config"
 	"github.com/steveyegge/beads/internal/storage/domain"
 	"github.com/steveyegge/beads/internal/types"
 )
+
+// createDependencyArgs maps the named provenance flag onto the same input
+// as --deps. Keeping the full target here preserves colon-bearing references.
+func createDependencyArgs(cmd *cobra.Command) []string {
+	deps, _ := cmd.Flags().GetStringSlice("deps")
+	if cmd.Flags().Changed("discovered-from") {
+		source, _ := cmd.Flags().GetString("discovered-from")
+		if strings.TrimSpace(source) == "" {
+			FatalErrorRespectJSON("--discovered-from requires a source issue ID")
+		}
+		deps = append(deps, string(types.DepDiscoveredFrom)+":"+source)
+	}
+	return deps
+}
 
 func parseDepSpecs(deps []string) ([]domain.DependencySpec, error) {
 	var out []domain.DependencySpec
@@ -33,12 +48,12 @@ func parseDepSpec(raw string) (domain.DependencySpec, error) {
 		}, nil
 	}
 
-	parts := strings.SplitN(raw, ":", 2)
-	if len(parts) != 2 {
-		return domain.DependencySpec{}, fmt.Errorf("invalid dependency format %q, expected 'type:id' or 'id'", raw)
+	kind, id, _ := strings.Cut(raw, ":")
+	rawType := types.DependencyType(strings.TrimSpace(kind))
+	target := strings.TrimSpace(id)
+	if target == "" {
+		return domain.DependencySpec{}, fmt.Errorf("missing target in dependency %q", raw)
 	}
-	rawType := types.DependencyType(strings.TrimSpace(parts[0]))
-	target := strings.TrimSpace(parts[1])
 
 	spec := domain.DependencySpec{TargetID: target}
 	switch rawType {
@@ -76,20 +91,10 @@ func buildWaitsFor(spawnerID, gate string) (*domain.WaitsForSpec, error) {
 	return &domain.WaitsForSpec{SpawnerID: spawnerID, Gate: gate}, nil
 }
 
-func discoveredFromParent(deps []string) string {
-	for _, raw := range deps {
-		raw = strings.TrimSpace(raw)
-		if raw == "" || !strings.Contains(raw, ":") {
-			continue
-		}
-		parts := strings.SplitN(raw, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		depType := types.DependencyType(strings.TrimSpace(parts[0]))
-		target := strings.TrimSpace(parts[1])
-		if depType == types.DepDiscoveredFrom && target != "" {
-			return target
+func discoveredFromSource(deps []domain.DependencySpec) string {
+	for _, dep := range deps {
+		if dep.Type == types.DepDiscoveredFrom {
+			return dep.TargetID
 		}
 	}
 	return ""

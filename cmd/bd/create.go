@@ -41,6 +41,10 @@ var createCmd = &cobra.Command{
 		file, _ := cmd.Flags().GetString("file")
 		graphFile, _ := cmd.Flags().GetString("graph")
 
+		if cmd.Flags().Changed("discovered-from") && (file != "" || graphFile != "") {
+			FatalError("--discovered-from is only valid for single-issue create")
+		}
+
 		// If file flag is provided, parse markdown and create multiple issues
 		if file != "" {
 			if graphFile != "" {
@@ -166,9 +170,17 @@ var createCmd = &cobra.Command{
 		explicitID, _ := cmd.Flags().GetString("id")
 		parentID, _ := cmd.Flags().GetString("parent")
 		externalRef, _ := cmd.Flags().GetString("external-ref")
-		deps, _ := cmd.Flags().GetStringSlice("deps")
+		deps := createDependencyArgs(cmd)
+		dependencySpecs, err := parseDepSpecs(deps)
+		if err != nil {
+			FatalErrorRespectJSON("%v", err)
+		}
 		waitsFor, _ := cmd.Flags().GetString("waits-for")
 		waitsForGate, _ := cmd.Flags().GetString("waits-for-gate")
+		waitSpec, err := buildWaitsFor(waitsFor, waitsForGate)
+		if err != nil {
+			FatalError("%v", err)
+		}
 		forceCreate, _ := cmd.Flags().GetBool("force")
 		repoOverride, _ := cmd.Flags().GetString("repo")
 		wisp, _ := cmd.Flags().GetBool("ephemeral")
@@ -537,191 +549,56 @@ var createCmd = &cobra.Command{
 		})
 
 		ctx := createCtx
-
-		// Check if any dependencies are discovered-from type
-		// If so, inherit source_repo from the parent issue
-		var discoveredFromParentID string
-		for _, depSpec := range deps {
-			depSpec = strings.TrimSpace(depSpec)
-			if depSpec == "" {
-				continue
-			}
-
-			var depType types.DependencyType
-			var dependsOnID string
-
-			if strings.Contains(depSpec, ":") {
-				parts := strings.SplitN(depSpec, ":", 2)
-				if len(parts) == 2 {
-					depType = types.DependencyType(strings.TrimSpace(parts[0]))
-					dependsOnID = strings.TrimSpace(parts[1])
-
-					if depType == types.DepDiscoveredFrom && dependsOnID != "" {
-						discoveredFromParentID = dependsOnID
-						break
-					}
-				}
-			}
+		if !issue.NoHistory && store.IsInfraTypeCtx(ctx, issue.IssueType) {
+			issue.Ephemeral = true
 		}
-
-		// If we found a discovered-from dependency, inherit source_repo from parent
-		if discoveredFromParentID != "" {
-			parentIssue, err := store.GetIssue(ctx, discoveredFromParentID)
-			if err == nil && parentIssue.SourceRepo != "" {
-				issue.SourceRepo = parentIssue.SourceRepo
-			}
-			// If error getting parent or parent has no source_repo, continue with default
+		txStore, ok := store.(storage.CreateTransactor)
+		if !ok {
+			FatalError("store does not support transactional create")
 		}
-
-		if err := store.CreateIssue(ctx, issue, actor); err != nil {
-			FatalError("%v", err)
+		// Rebuild the candidate after a confirmed rollback. In counter mode
+		// reusing the aborted attempt's ID would skip advancing the counter.
+		requestedIssue := *issue
+		requestedIssue.CreatedAt = time.Now().UTC()
+		outcome, err := txStore.RunCreateInTransaction(ctx, func(tx storage.Transaction) (string, error) {
+			*issue = requestedIssue
+			if err := createIssueWithDependencies(ctx, tx, issue, parentID, dependencySpecs, waitSpec, actor); err != nil {
+				return "", err
+			}
+			return issue.ID, nil
+		})
+		if err != nil {
+			FatalErrorRespectJSON("%v", err)
 		}
-
-		// Track whether any post-create writes occurred. CreateIssue commits
-		// the issue and its initial labels to Dolt internally, but subsequent
-		// AddDependency calls only write to the working set. A follow-up Dolt
-		// commit is needed to persist them (GH#2009).
-		postCreateWrites := false
-
-		// If parent was specified, add parent-child dependency
-		if parentID != "" {
-			dep := &types.Dependency{
-				IssueID:     issue.ID,
-				DependsOnID: parentID,
-				Type:        types.DepParentChild,
-			}
-			if err := store.AddDependency(ctx, dep, actor); err != nil {
-				WarnError("failed to add parent-child dependency %s -> %s: %v", issue.ID, parentID, err)
-			} else {
-				postCreateWrites = true
-			}
+		commandDidExplicitDoltCommit = true
+		if outcome.CommitUncertain != nil {
+			commandCreateCommitUncertain = true
+			reportUncertainCreate(issue.ID, outcome.CommitUncertain)
+			return
 		}
+		commandCreatePublished = parentID != "" || len(dependencySpecs) > 0 || waitSpec != nil
 
-		// Add dependencies if specified (format: type:id or just id for default "blocks" type)
-		for _, depSpec := range deps {
-			depSpec = strings.TrimSpace(depSpec)
-			if depSpec == "" {
-				continue
-			}
-
-			var depType types.DependencyType
-			var dependsOnID string
-			swapDirection := false
-
-			if strings.Contains(depSpec, ":") {
-				parts := strings.SplitN(depSpec, ":", 2)
-				if len(parts) != 2 {
-					WarnError("invalid dependency format '%s', expected 'type:id' or 'id'", depSpec)
-					continue
-				}
-				rawType := types.DependencyType(strings.TrimSpace(parts[0]))
-				dependsOnID = strings.TrimSpace(parts[1])
-
-				switch rawType {
-				case "depends-on", "blocked-by":
-					// Alias: the new issue depends on the target. Store as a blocks edge.
-					depType = types.DepBlocks
-				case types.DepBlocks:
-					// Explicit "blocks:X" means the new issue blocks X, so store X -> new issue.
-					depType = types.DepBlocks
-					swapDirection = true
-				default:
-					depType = rawType
-				}
-			} else {
-				depType = types.DepBlocks
-				dependsOnID = depSpec
-			}
-
-			if !depType.IsValid() {
-				FatalErrorRespectJSON("invalid dependency type %q (must be non-empty, max 50 chars); valid types: %s", depType, createDepsAcceptedTypeList())
-			}
-			if !depType.IsWellKnown() {
-				FatalErrorRespectJSON("unknown dependency type %q; valid types: %s", depType, createDepsAcceptedTypeList())
-			}
-
-			dep := &types.Dependency{
-				IssueID:     issue.ID,
-				DependsOnID: dependsOnID,
-				Type:        depType,
-			}
-			if swapDirection {
-				dep.IssueID = dependsOnID
-				dep.DependsOnID = issue.ID
-			}
-			if err := store.AddDependency(ctx, dep, actor); err != nil {
-				WarnError("failed to add dependency %s -> %s: %v", issue.ID, dependsOnID, err)
-			} else {
-				postCreateWrites = true
-			}
+		var createWarning string
+		if outcome.HistoryWarning != nil {
+			WarnError("issue %s and its relationships were created; recording Dolt history failed: %v", issue.ID, outcome.HistoryWarning)
+			createWarning = "dolt_history_unconfirmed"
 		}
-
-		// Add waits-for dependency if specified
-		if waitsFor != "" {
-			// Validate gate type
-			gate := waitsForGate
-			if gate == "" {
-				gate = types.WaitsForAllChildren
-			}
-			if gate != types.WaitsForAllChildren && gate != types.WaitsForAnyChildren {
-				FatalError("invalid --waits-for-gate value '%s' (valid: all-children, any-children)", gate)
-			}
-
-			// Create metadata JSON
-			meta := types.WaitsForMeta{
-				Gate: gate,
-			}
-			metaJSON, err := json.Marshal(meta)
-			if err != nil {
-				FatalError("failed to serialize waits-for metadata: %v", err)
-			}
-
-			dep := &types.Dependency{
-				IssueID:     issue.ID,
-				DependsOnID: waitsFor,
-				Type:        types.DepWaitsFor,
-				Metadata:    string(metaJSON),
-			}
-			if err := store.AddDependency(ctx, dep, actor); err != nil {
-				WarnError("failed to add waits-for dependency %s -> %s: %v", issue.ID, waitsFor, err)
-			} else {
-				postCreateWrites = true
-			}
-		}
-
-		// Commit to Dolt. In DoltStore mode, CreateIssue commits the issue
-		// row internally, so only post-create metadata (deps) needs a separate
-		// commit. In EmbeddedDoltStore mode, CreateIssue writes
-		// to the working set without a Dolt commit, so we always commit
-		// everything together at the end.
-		if !usesSQLServer() || postCreateWrites {
-			commitMsg := fmt.Sprintf("bd: create %s", issue.ID)
-			if err := store.Commit(ctx, commitMsg); err != nil && !isDoltNothingToCommit(err) {
-				WarnError("failed to commit: %v", err)
-			}
-		}
-
-		// If issue was routed to a different repo, commit pending changes.
-		// Push is NOT done here — periodic sync handles pushes to
-		// DoltHub remotes. Per-create pushes caused 22GB of git-remote-cache
-		// bloat with dozens of agents creating wisps constantly (hq-glw).
-		if repoPath != "." && targetStore != nil {
-			if err := targetStore.Commit(ctx, fmt.Sprintf("bd: create (auto-commit) by %s", actor)); err != nil && !isDoltNothingToCommit(err) {
-				debug.Logf("warning: failed to commit routed repo: %v", err)
-			}
-		}
-
-		// Push to remote if this was a remote-routed create.
-		// Done explicitly (not via defer) because FatalError calls os.Exit,
-		// which skips deferred functions.
-		if remoteCache != nil {
+		if remoteCache != nil && createWarning == "" {
 			if pushErr := remoteCache.Push(rootCtx, repoPath); pushErr != nil {
-				FatalError("failed to push to %s: %v\nThe issue was created locally but not synced to the remote.", repoPath, pushErr)
+				WarnError("issue %s was created locally; sync to %s was not confirmed: %v", issue.ID, repoPath, pushErr)
+				createWarning = "remote_sync_unconfirmed"
 			}
 		}
 
 		if jsonOutput {
-			outputJSON(issue)
+			if createWarning == "" {
+				outputJSON(issue)
+			} else {
+				outputJSON(struct {
+					*types.Issue
+					CreateWarning string `json:"create_warning"`
+				}{issue, createWarning})
+			}
 		} else if silent {
 			fmt.Println(issue.ID)
 		} else {
@@ -885,7 +762,8 @@ func init() {
 	createCmd.Flags().StringSlice("label", []string{}, "Alias for --labels")
 	_ = createCmd.Flags().MarkHidden("label") // Only fails if flag missing (caught in tests)
 	createCmd.Flags().String("id", "", "Explicit issue ID (e.g., 'bd-42' for partitioning)")
-	createCmd.Flags().String("parent", "", "Parent issue ID for hierarchical child (e.g., 'bd-a3f8e9')")
+	createCmd.Flags().String("parent", "", "Create a hierarchical child (dotted ID) of this issue")
+	createCmd.Flags().String("discovered-from", "", "Record non-blocking provenance from this source issue; does not create a child")
 	createCmd.Flags().Bool("no-inherit-labels", false, "Don't inherit labels from parent issue")
 	createCmd.Flags().StringSlice("deps", []string{}, "Dependencies in format 'type:id' or 'id' (e.g., 'discovered-from:bd-20,blocks:bd-15' or 'bd-20')")
 	createCmd.Flags().String("waits-for", "", "Spawner issue ID to wait for (creates waits-for dependency for fanout gate)")

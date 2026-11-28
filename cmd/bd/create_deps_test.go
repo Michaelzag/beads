@@ -153,7 +153,7 @@ func TestBuildWaitsFor(t *testing.T) {
 	})
 }
 
-func TestDiscoveredFromParent(t *testing.T) {
+func TestDiscoveredFromSource(t *testing.T) {
 	tests := []struct {
 		name string
 		in   []string
@@ -162,15 +162,18 @@ func TestDiscoveredFromParent(t *testing.T) {
 		{"none", []string{"bd-1", "blocks:bd-2"}, ""},
 		{"present", []string{"bd-1", "discovered-from:bd-99", "blocks:bd-2"}, "bd-99"},
 		{"first wins", []string{"discovered-from:bd-7", "discovered-from:bd-8"}, "bd-7"},
-		{"empty target ignored", []string{"discovered-from:", "discovered-from:bd-9"}, "bd-9"},
+		{"external source", []string{"discovered-from:external:github:123"}, "external:github:123"},
 		{"whitespace trimmed", []string{"  discovered-from: bd-5 "}, "bd-5"},
 		{"empty input", nil, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := discoveredFromParent(tt.in)
-			if got != tt.want {
-				t.Errorf("discoveredFromParent(%v) = %q, want %q", tt.in, got, tt.want)
+			deps, err := parseDepSpecs(tt.in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := discoveredFromSource(deps); got != tt.want {
+				t.Errorf("discoveredFromSource(%v) = %q, want %q", deps, got, tt.want)
 			}
 		})
 	}

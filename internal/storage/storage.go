@@ -483,6 +483,23 @@ type Transaction interface {
 	GetIssueComments(ctx context.Context, issueID string) ([]*types.Comment, error)
 }
 
+// CreateTransactor publishes a single issue and its relationships together.
+// The callback returns the issue ID to use in the history commit message.
+// A returned error means the mutation failed before publication. The two
+// exceptional outcomes below must not cause the caller to retry the create.
+type CreateTransactor interface {
+	RunCreateInTransaction(ctx context.Context, fn func(Transaction) (string, error)) (CreateTxOutcome, error)
+}
+
+type CreateTxOutcome struct {
+	// CommitUncertain means the SQL commit returned an error and the issue may
+	// already exist. Use the callback's issue ID to reconcile by reading.
+	CommitUncertain error
+	// HistoryWarning means the issue and relationships are in the working set
+	// but recording them in Dolt version history returned an error.
+	HistoryWarning error
+}
+
 // DependencyAddOptions controls transaction-scoped dependency insertion.
 type DependencyAddOptions struct {
 	// SkipCycleCheck bypasses the recursive pre-insert cycle check. This is

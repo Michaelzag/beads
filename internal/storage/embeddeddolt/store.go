@@ -103,6 +103,12 @@ func newStore(ctx context.Context, beadsDir, database, branch string) (*Embedded
 //
 // The database must already exist (created during initSchema).
 func (s *EmbeddedDoltStore) withConn(ctx context.Context, commit bool, fn func(tx *sql.Tx) error) (err error) {
+	return s.withConnTracked(ctx, commit, fn, nil)
+}
+
+// sqlCommitted reports whether an attempted commit was acknowledged, and
+// runs before cleanup so a cleanup error cannot mask a successful commit.
+func (s *EmbeddedDoltStore) withConnTracked(ctx context.Context, commit bool, fn func(tx *sql.Tx) error, sqlCommitted func(error)) (err error) {
 	if s.closed.Load() {
 		err = errClosed
 		return
@@ -136,7 +142,11 @@ func (s *EmbeddedDoltStore) withConn(ctx context.Context, commit bool, fn func(t
 		return
 	}
 
-	if cErr := tx.Commit(); cErr != nil {
+	cErr := tx.Commit()
+	if sqlCommitted != nil {
+		sqlCommitted(cErr)
+	}
+	if cErr != nil {
 		err = fmt.Errorf("embeddeddolt: commit tx: %w", cErr)
 		return
 	}

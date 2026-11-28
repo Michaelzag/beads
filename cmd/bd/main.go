@@ -102,6 +102,11 @@ var (
 	// This prevents a redundant auto-commit attempt in PersistentPostRun.
 	commandDidExplicitDoltCommit bool
 
+	// Single create reports its own mutation outcome. Do not turn a published
+	// create into a failed command because maintenance failed afterward.
+	commandCreatePublished       bool
+	commandCreateCommitUncertain bool
+
 	// commandDidWriteTipMetadata is set when a command records a tip as "shown" by writing
 	// metadata (tip_*_last_shown). This will be used to create a separate Dolt commit for
 	// tip writes, even when the main command is read-only.
@@ -627,6 +632,8 @@ var rootCmd = &cobra.Command{
 		commandDidWrite.Store(false)
 		commandMayEmptyJSONLExport.Store(false)
 		commandDidExplicitDoltCommit = false
+		commandCreatePublished = false
+		commandCreateCommitUncertain = false
 		commandDidWriteTipMetadata = false
 		commandTipIDsShown = make(map[string]struct{})
 
@@ -1174,7 +1181,14 @@ var rootCmd = &cobra.Command{
 				_ = uowProvider.Close(rootCtx)
 				uowProvider = nil
 			}
-		} else if cmd.Name() != "close-claim" && cmd.Name() != "history" {
+		} else if cmd.Name() != "close-claim" && cmd.Name() != "history" && !commandCreateCommitUncertain {
+			maintenanceError := func(message string, err error) {
+				if commandCreatePublished {
+					WarnError("%s: %v", message, err)
+					return
+				}
+				FatalError("%s: %v", message, err)
+			}
 			// Dolt auto-commit: after a successful write command (and after final flush),
 			// create a Dolt commit so changes don't remain only in the working set.
 			if commandDidWrite.Load() && !commandDidExplicitDoltCommit {
@@ -1188,14 +1202,14 @@ var rootCmd = &cobra.Command{
 			if commandDidWriteTipMetadata && len(commandTipIDsShown) > 0 {
 				// Only applies when dolt auto-commit is enabled and backend is versioned (Dolt).
 				if mode, err := getDoltAutoCommitMode(); err != nil {
-					FatalError("dolt tip auto-commit failed: %v", err)
+					maintenanceError("dolt tip auto-commit failed", err)
 				} else if mode == doltAutoCommitOn {
 					// Apply tip metadata writes now (deferred in recordTipShown for Dolt).
 					for tipID := range commandTipIDsShown {
 						key := fmt.Sprintf("tip_%s_last_shown", tipID)
 						value := time.Now().Format(time.RFC3339)
 						if err := store.SetLocalMetadata(rootCtx, key, value); err != nil {
-							FatalError("dolt tip auto-commit failed: %v", err)
+							maintenanceError("dolt tip auto-commit failed", err)
 						}
 					}
 
@@ -1205,7 +1219,7 @@ var rootCmd = &cobra.Command{
 					}
 					msg := formatDoltAutoCommitMessage("tip", getActor(), ids)
 					if err := maybeAutoCommit(rootCtx, doltAutoCommitParams{Command: "tip", MessageOverride: msg}); err != nil {
-						FatalError("dolt tip auto-commit failed: %v", err)
+						maintenanceError("dolt tip auto-commit failed", err)
 					}
 				}
 			}
@@ -1218,7 +1232,11 @@ var rootCmd = &cobra.Command{
 			// sync guidance after machine-readable output.
 			if shouldRunPostCommandAutoExport(cmd) {
 				if err := maybeAutoExport(rootCtx, serverMode, commandAllowsEmptyAutoExport(cmd)); err != nil {
-					FatalError("%v", err)
+					if commandCreatePublished {
+						WarnError("auto-export after create failed: %v", err)
+					} else {
+						FatalError("%v", err)
+					}
 				}
 			}
 

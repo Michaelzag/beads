@@ -461,6 +461,19 @@ bd create [title] [flags]
 
 **Aliases:** new
 
+Use `--discovered-from <id>` to record where work was found without making a
+child. It is equivalent to `--deps discovered-from:<id>` and does not block the
+finding. Use `--parent <id>` for a hierarchical child with a dotted ID. A
+single-issue create rolls back the issue if any requested relationship is
+rejected. Same-prefix local dependency targets must exist; existing external
+references do not require local rows.
+
+If a SQL commit acknowledgment is lost, JSON reports `create_outcome:
+commit_unknown` and a `candidate_id` instead of an issue object. Look up the
+candidate before retrying. If the issue and its relationships were published
+but Dolt history recording failed, JSON returns the issue ID and a
+`create_warning: dolt_history_unconfirmed` field; do not create it again.
+
 **Flags:**
 
 ```
@@ -474,6 +487,7 @@ bd create [title] [flags]
   -d, --description string      Issue description
       --design string           Design notes
       --design-file string      Read design from file (use - for stdin)
+      --discovered-from string  Record non-blocking provenance from this source issue; does not create a child
       --dry-run                 Preview what would be created without actually creating
       --due string              Due date/time. Formats: +6h, +1d, +2w, tomorrow, next monday, 2025-01-15
       --ephemeral               Create as ephemeral (short-lived, subject to TTL compaction)
@@ -493,7 +507,7 @@ bd create [title] [flags]
       --no-history              Skip Dolt commit history without making GC-eligible (for permanent agent beads)
       --no-inherit-labels       Don't inherit labels from parent issue
       --notes string            Additional notes
-      --parent string           Parent issue ID for hierarchical child (e.g., 'bd-a3f8e9')
+      --parent string           Create a hierarchical child (dotted ID) of this issue
   -p, --priority string         Priority (0-4 or P0-P4, 0=highest) (default "2")
       --repo string             Target repository for issue (overrides auto-routing)
       --silent                  Output only the issue ID (for scripting)

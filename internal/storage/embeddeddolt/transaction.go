@@ -26,13 +26,44 @@ func (s *EmbeddedDoltStore) RunInTransaction(ctx context.Context, commitMsg stri
 		return err
 	}
 
-	// Create a Dolt version commit from the working set changes.
-	if commitMsg != "" && len(tracker.DirtyTables()) > 0 {
-		return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
-			return versioncontrolops.StageAndCommit(ctx, db, tracker.DirtyTables(), commitMsg, commitAuthor)
-		})
+	return s.commitTransactionHistory(ctx, tracker.DirtyTables(), commitMsg)
+}
+
+// RunCreateInTransaction keeps version history and connection cleanup
+// errors distinct from a failed or uncertain issue write.
+func (s *EmbeddedDoltStore) RunCreateInTransaction(ctx context.Context, fn func(storage.Transaction) (string, error)) (storage.CreateTxOutcome, error) {
+	var tracker versioncontrolops.DirtyTableTracker
+	var id string
+	var outcome storage.CreateTxOutcome
+	var published bool
+	err := s.withConnTracked(ctx, true, func(tx *sql.Tx) error {
+		var err error
+		id, err = fn(&embeddedTransaction{tx: tx, dirty: &tracker})
+		return err
+	}, func(err error) {
+		outcome.CommitUncertain = err
+		published = err == nil
+	})
+	switch {
+	case outcome.CommitUncertain != nil:
+		return outcome, nil
+	case !published:
+		return outcome, err
+	case err != nil:
+		outcome.HistoryWarning = err
+	default:
+		outcome.HistoryWarning = s.commitTransactionHistory(ctx, tracker.DirtyTables(), "bd: create "+id)
 	}
-	return nil
+	return outcome, nil
+}
+
+func (s *EmbeddedDoltStore) commitTransactionHistory(ctx context.Context, tables map[string]bool, msg string) error {
+	if msg == "" || len(tables) == 0 {
+		return nil
+	}
+	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+		return versioncontrolops.StageAndCommit(ctx, db, tables, msg, commitAuthor)
+	})
 }
 
 type embeddedTransaction struct {

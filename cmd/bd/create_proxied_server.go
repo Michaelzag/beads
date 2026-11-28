@@ -130,7 +130,7 @@ func runCreateProxiedSingle(_ *cobra.Command, ctx context.Context, in createInpu
 		InheritLabelsFromParent: !in.noInheritLabels && in.parentID != "",
 		Dependencies:            deps,
 		WaitsFor:                waitsFor,
-		DiscoveredFromParent:    discoveredFromParent(in.deps),
+		DiscoveredFromParent:    discoveredFromSource(deps),
 		ForcePrefix:             in.force,
 	}
 
