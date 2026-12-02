@@ -611,6 +611,14 @@ func restoreChangeDirSelection() {
 	changeDirEnvSnapshot = nil
 }
 
+func isSeatProtocolCommand(name string) bool {
+	return name == "seat-admission" || name == "seat-fence"
+}
+
+func isGuardedTrackerCommand(name string) bool {
+	return isConditionalCloseCommand(name) || name == "claim-assigned" || isSeatProtocolCommand(name)
+}
+
 var rootCmd = &cobra.Command{
 	Use:   "bd",
 	Short: "bd - Dependency-aware issue tracker",
@@ -625,6 +633,16 @@ var rootCmd = &cobra.Command{
 		_ = cmd.Help() // Help() always returns nil for cobra commands
 	},
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
+		cmdName := cmd.Name()
+		isHistory := cmdName == "history"
+		isConditionalClose := isConditionalCloseCommand(cmdName)
+		isSeatProtocol := isSeatProtocolCommand(cmdName)
+		isGuardedCommand := isGuardedTrackerCommand(cmdName)
+		isSeatRead := isSeatProtocol && len(args) == 1 && args[0] == "read"
+		// Preserve legacy close-claim signal handling. Other guarded
+		// commands and history must not flush someone else's batch.
+		allowBatchFlush := !isHistory && (!isGuardedCommand || cmdName == "close-claim")
+
 		// Initialize CommandContext to hold runtime state (replaces scattered globals)
 		initCommandContext()
 
@@ -637,10 +655,9 @@ var rootCmd = &cobra.Command{
 		commandDidWriteTipMetadata = false
 		commandTipIDsShown = make(map[string]struct{})
 
-		// Set up signal-aware context with batch commit flush on shutdown.
-		// Unlike signal.NotifyContext, this also handles SIGHUP and flushes
-		// pending batch commits before canceling the context.
-		rootCtx, rootCancel = setupGracefulShutdown()
+		// Set up signal-aware context, flushing pending batch commits on
+		// shutdown only for commands that allow it.
+		rootCtx, rootCancel = setupGracefulShutdown(allowBatchFlush)
 
 		// Initialize OTel (no-op unless BD_OTEL_METRICS_URL or BD_OTEL_STDOUT=true).
 		// Must run before any DB access so SQL spans nest under command spans.
@@ -787,12 +804,7 @@ var rootCmd = &cobra.Command{
 		needsStoreDoltGrandchildren := []string{"remote"}
 
 		// Check both the command name and parent command name for subcommands
-		cmdName := cmd.Name()
 		isSubcommand := cmd.Parent() != nil && cmd.Parent().Name() != "bd"
-		isHistory := cmdName == "history"
-		isConditionalClose := isConditionalCloseCommand(cmdName)
-		isAssignedClaim := cmdName == "claim-assigned"
-		isGuardedMutation := isConditionalClose || isAssignedClaim
 		skipsStoreInit := false
 		if cmd.Parent() != nil {
 			parentName := cmd.Parent().Name()
@@ -838,7 +850,7 @@ var rootCmd = &cobra.Command{
 
 		// Ambient staleness warning: if Linear data is stale, warn once per
 		// shell session on stderr. Only fires when LINEAR_API_KEY is set.
-		if !isGuardedMutation && !isHistory {
+		if !isGuardedCommand && !isHistory {
 			maybeWarnLinearStaleness(cmd)
 		}
 
@@ -946,11 +958,10 @@ var rootCmd = &cobra.Command{
 		if isConditionalClose {
 			receiptOnly, _ = cmd.Flags().GetBool("receipt-only")
 		}
-		// Guarded mutations require an already provisioned database; no
-		// unrelated setup may publish before the mutation's own transaction.
-		// Conditional close lookup and replay run no unrelated maintenance.
+		// Guarded commands require an already provisioned database and
+		// skip unrelated setup and maintenance, even when reading.
 		// History must not migrate or update version tracking while reading.
-		if !isGuardedMutation && !isHistory {
+		if !isGuardedCommand && !isHistory {
 			trackBdVersion()
 			// Run automatic migrations before opening the main store, including
 			// for ordinary read-only commands (bd-jgxi).
@@ -958,7 +969,7 @@ var rootCmd = &cobra.Command{
 		}
 
 		// Read-only commands avoid modifying the database on store open (GH#804).
-		useReadOnly := isReadOnlyCommand(cmd.Name()) || receiptOnly
+		useReadOnly := isReadOnlyCommand(cmdName) || receiptOnly || isSeatRead
 
 		// Initialize direct storage access
 		var err error
@@ -969,7 +980,7 @@ var rootCmd = &cobra.Command{
 		doltCfg := &dolt.Config{
 			// ReadOnly suppresses server-side schema/bootstrap maintenance.
 			// Each guarded backend selects the transaction mode itself.
-			ReadOnly: useReadOnly || isGuardedMutation,
+			ReadOnly: useReadOnly || isGuardedCommand,
 			BeadsDir: beadsDir,
 		}
 
@@ -1046,10 +1057,10 @@ var rootCmd = &cobra.Command{
 
 		// Keep standalone CLI auto-start behavior centralized so doctor and
 		// other helper paths stay in lockstep with the main command path.
-		if isGuardedMutation && proxiedServerMode {
+		if isGuardedCommand && proxiedServerMode {
 			FatalError("configured store does not support %s", cmdName)
 		}
-		if !isGuardedMutation && !isHistory {
+		if !isGuardedCommand && !isHistory {
 			dolt.ApplyCLIAutoStart(beadsDir, doltCfg)
 		}
 
@@ -1085,7 +1096,7 @@ var rootCmd = &cobra.Command{
 		// Removing them WILL cause unrecoverable data corruption and data loss.
 		// Dolt manages these files itself; external interference is never safe.
 
-		if isGuardedMutation {
+		if isGuardedCommand {
 			store, err = newCloseClaimStore(rootCtx, doltCfg)
 		} else {
 			store, err = newDoltStore(rootCtx, doltCfg)
@@ -1112,9 +1123,8 @@ var rootCmd = &cobra.Command{
 			FatalError("failed to open database: %v", err)
 		}
 
-		// History and assigned claim must not flush another command's batch on a signal.
 		storeMutex.Lock()
-		storeActive = !isHistory && !isAssignedClaim
+		storeActive = allowBatchFlush
 		storeMutex.Unlock()
 
 		// Auto-import from issues.jsonl when embedded database is empty (GH#2994).
@@ -1124,21 +1134,22 @@ var rootCmd = &cobra.Command{
 		// Skip auto-import when the user is explicitly running "bd import" —
 		// the import command handles JSONL files itself and auto-importing
 		// first would interfere (double-import / upsert confusion).
-		if !isGuardedMutation && shouldRunAutoImportJSONL(cmd, store, useReadOnly, globalFlag, doltCfg.ServerMode) {
+		if !isGuardedCommand && shouldRunAutoImportJSONL(cmd, store, useReadOnly, globalFlag, doltCfg.ServerMode) {
 			maybeAutoImportJSONL(rootCtx, store, beadsDir)
 		}
 
 		// Validate workspace identity for write commands (GH#2438, GH#2372)
 		// Skip for read-only commands since they can't corrupt data.
+		// Guarded seat commands and conditional closes do their own checks.
 		// Skip for --global: the global database uses a sentinel project ID
 		// that won't match any project's metadata.json.
-		if !isConditionalClose && !useReadOnly && !globalFlag && os.Getenv("BEADS_SKIP_IDENTITY_CHECK") != "1" {
+		if !isConditionalClose && !isSeatProtocol && !useReadOnly && !globalFlag && os.Getenv("BEADS_SKIP_IDENTITY_CHECK") != "1" {
 			validateWorkspaceIdentity(rootCtx, beadsDir)
 		}
 
 		// Initialize hook runner
 		// dbPath is .beads/something.db, so workspace root is parent of .beads
-		if !isGuardedMutation && dbPath != "" {
+		if !isGuardedCommand && dbPath != "" {
 			beadsDir := filepath.Dir(dbPath)
 			hookRunner = hooks.NewRunner(filepath.Join(beadsDir, "hooks"))
 		}
@@ -1148,19 +1159,19 @@ var rootCmd = &cobra.Command{
 		// Set BD_NO_HOOKS=1 to disable all hook firing (useful for
 		// bulk imports, migrations, or environments where hooks
 		// should not run).
-		if !isGuardedMutation && hookRunner != nil && store != nil && !config.GetBool("no-hooks") {
+		if !isGuardedCommand && hookRunner != nil && store != nil && !config.GetBool("no-hooks") {
 			store = storage.NewHookFiringStore(store, hookRunner)
 		}
 
 		// Warn if multiple databases detected in directory hierarchy
-		if !isGuardedMutation {
+		if !isGuardedCommand {
 			warnMultipleDatabases(dbPath)
 		}
 
 		// Load molecule templates from hierarchical catalog locations
 		// Templates are loaded after auto-import to ensure the database is up-to-date.
 		// Import and history don't need to seed the molecule catalog.
-		if !isGuardedMutation && !isHistory && cmdName != "import" && store != nil {
+		if !isGuardedCommand && !isHistory && cmdName != "import" && store != nil {
 			beadsDir := filepath.Dir(dbPath)
 			loader := molecules.NewLoader(store)
 			if result, err := loader.LoadAll(rootCtx, beadsDir); err != nil {
@@ -1184,7 +1195,7 @@ var rootCmd = &cobra.Command{
 				_ = uowProvider.Close(rootCtx)
 				uowProvider = nil
 			}
-		} else if !isConditionalCloseCommand(cmd.Name()) && cmd.Name() != "claim-assigned" && cmd.Name() != "history" && !commandCreateCommitUncertain {
+		} else if !isGuardedTrackerCommand(cmd.Name()) && cmd.Name() != "history" && !commandCreateCommitUncertain {
 			maintenanceError := func(message string, err error) {
 				if commandCreatePublished {
 					WarnError("%s: %v", message, err)
@@ -1331,9 +1342,9 @@ func checkBlockedEnvVars() error {
 }
 
 // setupGracefulShutdown creates a context that cancels on SIGINT/SIGTERM/SIGHUP.
-// Before cancellation, it flushes pending batch commits so that accumulated
-// changes in the Dolt working set are not lost on graceful shutdown.
-func setupGracefulShutdown() (context.Context, context.CancelFunc) {
+// When allowed, it flushes pending batch commits before cancellation so that
+// working-set changes are not lost on graceful shutdown.
+func setupGracefulShutdown(allowBatchFlush bool) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // G118: cancel is returned and called by caller
 
 	sigCh := make(chan os.Signal, 1)
@@ -1342,7 +1353,9 @@ func setupGracefulShutdown() (context.Context, context.CancelFunc) {
 	go func() {
 		select {
 		case <-sigCh:
-			flushBatchCommitOnShutdown()
+			if allowBatchFlush {
+				flushBatchCommitOnShutdown()
+			}
 			cancel()
 			// On second signal, force exit
 			<-sigCh
