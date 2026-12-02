@@ -268,6 +268,27 @@ func TestSeatOperationReceiptRejectsInvalidShape(t *testing.T) {
 	assertSeatOperationTestRead(t, ctx, tx, legacyIntent, issueops.SeatOperationReadResult{}, issueops.ErrSeatOperationUnavailable)
 }
 
+func TestSeatOperationReceiptRejectsAmbiguousCommittedFence(t *testing.T) {
+	store, cleanup := setupTestStore(t)
+	defer cleanup()
+	ctx, cancel := testContext(t)
+	defer cancel()
+	intent := seatOperationTestIntent(t, ctx, store)
+	key := fmt.Sprintf("_seat_fence_v1:%x", sha256.Sum256([]byte(intent.SeatID)))
+	record := `{"seat_id":"registered-seat-1","epoch":1,"epoch":2,"move_id":"move","write_id":"550e8400-e29b-41d4-a716-446655440000"}`
+	tx := beginSeatFenceTestTx(t, ctx, store)
+	if _, err := tx.ExecContext(ctx, "INSERT INTO metadata (`key`, value) VALUES (?, ?)", key, record); err != nil {
+		t.Fatal(err)
+	}
+	stageSeatFenceTestMetadata(t, ctx, tx)
+	if err := commitSeatFenceTestTx(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	tx = beginSeatFenceTestTx(t, ctx, store)
+	defer tx.Rollback()
+	assertSeatOperationTestRead(t, ctx, tx, intent, issueops.SeatOperationReadResult{}, issueops.ErrSeatOperationUnavailable)
+}
+
 func TestSeatOperationReceiptPausedMutationLosesToMove(t *testing.T) {
 	store, cleanup := setupConcurrentTestStore(t)
 	defer cleanup()

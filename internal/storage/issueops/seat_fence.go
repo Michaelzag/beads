@@ -298,6 +298,10 @@ func decodeSeatFence(value, seatID string) (SeatFence, error) {
 	if err := json.Unmarshal([]byte(value), &record); err != nil {
 		return SeatFence{}, fmt.Errorf("%w: decode fence: %w", ErrSeatFenceUnavailable, err)
 	}
+	canonical, err := json.Marshal(record)
+	if err != nil || string(canonical) != value {
+		return SeatFence{}, fmt.Errorf("%w: noncanonical fence record", ErrSeatFenceUnavailable)
+	}
 	nonce, err := uuid.Parse(record.WriteID)
 	if !utf8.ValidString(value) || record.SeatID != seatID || record.Epoch <= 0 || !validSeatFenceID(record.MoveID) ||
 		err != nil || nonce.Version() != 4 || nonce.Variant() != uuid.RFC4122 || record.WriteID != nonce.String() {
