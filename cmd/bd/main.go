@@ -1112,9 +1112,9 @@ var rootCmd = &cobra.Command{
 			FatalError("failed to open database: %v", err)
 		}
 
-		// History and assigned claim must not flush another command's batch on a signal.
+		// Read-only history and assigned seat commands must never flush another command's batch.
 		storeMutex.Lock()
-		storeActive = !isHistory && !isAssignedClaim
+		storeActive = !isHistory && !isAssignedClaim && cmdName != "close-assigned"
 		storeMutex.Unlock()
 
 		// Auto-import from issues.jsonl when embedded database is empty (GH#2994).
