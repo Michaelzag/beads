@@ -163,6 +163,143 @@ func TestCloseAssignedConcurrentCustodyWrite(t *testing.T) {
 	}
 }
 
+func TestCloseAssignedConcurrentManagedPublication(t *testing.T) {
+	store, cleanup := setupConcurrentTestStore(t)
+	defer cleanup()
+	ctx, cancel := testContext(t)
+	defer cancel()
+
+	const (
+		id        = "test-assigned-publication"
+		unrelated = "test-assigned-publication-unrelated"
+		edit      = "Acceptance criteria from the managed writer"
+	)
+	intent := closeAssignedTestIntent(id, 300)
+	receiptKey := "_close_assigned_v1:" + intent.OperationID
+	item := &types.Issue{ID: id, Title: id, AcceptanceCriteria: closeTestAcceptance,
+		Assignee: closeAssignedTestActor, Status: types.StatusOpen, Priority: 2, IssueType: types.TypeTask,
+		Labels: []string{"repo:beta", "repo:Alpha"}}
+	if err := store.CreateIssue(ctx, item, closeAssignedTestActor); err != nil {
+		t.Fatalf("create assigned issue: %v", err)
+	}
+	createCloseTestIssue(t, ctx, store, unrelated)
+	requireCleanCloseAssignedTracker(t, ctx, store)
+	before := readTrackerState(ctx, t, store, id)
+
+	type delta struct{ table, key, change string }
+	checkPublication := func(parent string, want ...delta) string {
+		t.Helper()
+		var head, actualParent string
+		if err := store.db.QueryRowContext(ctx, "SELECT DOLT_HASHOF('HEAD'), DOLT_HASHOF('HEAD~1')").Scan(&head, &actualParent); err != nil {
+			t.Fatalf("read HEAD and its parent: %v", err)
+		}
+		if head == parent || actualParent != parent {
+			t.Fatalf("HEAD %s has parent %s, want a new commit directly after %s", head, actualParent, parent)
+		}
+		rows, err := store.db.QueryContext(ctx, `
+			SELECT 'issues', COALESCE(to_id, from_id), diff_type
+			FROM dolt_diff('HEAD~1', 'HEAD', 'issues')
+			UNION ALL
+			SELECT 'events', COALESCE(to_issue_id, from_issue_id), CONCAT(diff_type, ':', COALESCE(to_event_type, from_event_type))
+			FROM dolt_diff('HEAD~1', 'HEAD', 'events')
+			UNION ALL
+			SELECT 'metadata', COALESCE(to_key, from_key), diff_type
+			FROM dolt_diff('HEAD~1', 'HEAD', 'metadata')
+			UNION ALL
+			SELECT 'config', '', diff_type FROM dolt_diff('HEAD~1', 'HEAD', 'config')
+			ORDER BY 1, 2, 3`)
+		if err != nil {
+			t.Fatalf("diff commit %s against %s: %v", head, actualParent, err)
+		}
+		defer func() { _ = rows.Close() }()
+		var got []delta
+		for rows.Next() {
+			var d delta
+			if err := rows.Scan(&d.table, &d.key, &d.change); err != nil {
+				t.Fatalf("scan commit diff: %v", err)
+			}
+			got = append(got, d)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatalf("read commit diff: %v", err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("commit %s diff against parent %s = %+v, want %+v", head, actualParent, got, want)
+		}
+		return head
+	}
+
+	seat, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin seat transaction: %v", err)
+	}
+	defer func() { _ = seat.Rollback() }()
+	wantReceipt := storage.CloseClaimReceipt{Outcome: storage.CloseClaimClosed, CloseClaimIntent: intent}
+	wantReceipt.ExpectedAssignee = closeAssignedTestActor
+	candidate, err := issueops.CloseClaimInTx(ctx, seat, intent, closeAssignedTestActor, storage.CloseAssignedExecute, nil)
+	if err != nil || !candidate.Recorded || candidate.Receipt != wantReceipt {
+		t.Fatalf("seat did not record a private close after the clean-root check: %+v (%v)", candidate, err)
+	}
+
+	// The seat still pins its transaction connection and has not staged
+	// anything. Publish the unrelated change on the other connection through
+	// the managed transaction path, including its real history publication.
+	if err := store.RunInTransaction(ctx, "test: publish unrelated issue update", func(tx storage.Transaction) error {
+		return tx.UpdateIssue(ctx, unrelated, map[string]interface{}{"acceptance_criteria": edit}, closeTestActor)
+	}); err != nil {
+		t.Fatalf("commit managed update: %v", err)
+	}
+	writerHead := checkPublication(before.head,
+		delta{"issues", unrelated, "modified"},
+		delta{"metadata", storage.CloseGuardKey(unrelated), "modified"})
+	var acceptance string
+	if err := store.db.QueryRowContext(ctx, "SELECT acceptance_criteria FROM issues AS OF 'HEAD' WHERE id = ?", unrelated).Scan(&acceptance); err != nil || acceptance != edit {
+		t.Fatalf("managed commit %s has acceptance criteria %q (%v), want %q", writerHead, acceptance, err, edit)
+	}
+
+	// CloseClaim stages these same named tables inside the seat's transaction
+	// before publishing the Dolt commit and completing the SQL transaction.
+	err = store.doltAddAndCommitInTx(ctx, seat, []string{"metadata", "issues", "events"}, "bd: close claim "+id)
+	if err == nil {
+		err = seat.Commit()
+	}
+	if err != nil {
+		if !isSerializationError(err) && !errors.Is(err, issueops.ErrCloseAssignedUnavailable) {
+			t.Fatalf("publish seat close: %v", err)
+		}
+		_ = seat.Rollback()
+		before.head = writerHead
+		if after := readTrackerState(ctx, t, store, id); !reflect.DeepEqual(after, before) {
+			t.Fatalf("refused close changed the target, its events, guard, or the writer's HEAD: before = %+v, after = %+v", before, after)
+		}
+		var receipts int
+		if err := store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM metadata WHERE `key` = ?", receiptKey).Scan(&receipts); err != nil || receipts != 0 {
+			t.Fatalf("refused close left %d working receipts (%v), want zero", receipts, err)
+		}
+		if receipt, err := store.CloseClaim(ctx, intent, closeAssignedTestActor, storage.CloseAssignedLookup, nil); err != nil || receipt.Outcome != storage.CloseClaimMissing {
+			t.Fatalf("refused close has a committed receipt: %+v (%v)", receipt, err)
+		}
+		requireCleanCloseAssignedTracker(t, ctx, store)
+		t.Logf("seat publication refused (%v); HEAD remains the managed commit %s", err, writerHead)
+		return
+	}
+
+	seatHead := checkPublication(writerHead,
+		delta{"events", id, "added:" + string(types.EventClosed)},
+		delta{"issues", id, "modified"},
+		delta{"metadata", receiptKey, "added"},
+		delta{"metadata", storage.CloseGuardKey(id), "modified"})
+	var status, reason, session string
+	if err := store.db.QueryRowContext(ctx, "SELECT status, close_reason, closed_by_session FROM issues AS OF 'HEAD' WHERE id = ?", id).Scan(&status, &reason, &session); err != nil ||
+		status != string(types.StatusClosed) || reason != intent.CloseReason || session != intent.OperationID {
+		t.Fatalf("seat commit %s did not close the assigned issue: status=%q reason=%q session=%q (%v)", seatHead, status, reason, session, err)
+	}
+	if receipt, err := store.CloseClaim(ctx, intent, closeAssignedTestActor, storage.CloseAssignedLookup, nil); err != nil || receipt != wantReceipt {
+		t.Fatalf("committed assigned close receipt: %+v (%v), want %+v", receipt, err, wantReceipt)
+	}
+	t.Logf("seat commit %s contains only the assigned close after managed commit %s", seatHead, writerHead)
+}
+
 // closeAssignedTrackerDirt lists what the assigned-close pre-write check
 // refuses: any staged table, or unstaged changes in issues, events or
 // metadata, the tables an assigned close stages.
