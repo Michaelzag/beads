@@ -25,6 +25,45 @@ type SeatCloseConditions struct {
 	ExpectedRepoLabelsDigest string `json:"expected_repo_labels_digest"`
 }
 
+// SeatCloseView is a comparable snapshot, not proof of custody or settlement.
+type SeatCloseView struct {
+	ExpectedAcceptanceDigest string `json:"expected_acceptance_digest"`
+	ExpectedRepoLabelsDigest string `json:"expected_repo_labels_digest"`
+}
+
+// ReadSeatCloseViewInTx reads the digests used by the close CAS for one exact
+// issue. It does not check assignment: the mutation owns that check.
+func ReadSeatCloseViewInTx(ctx context.Context, tx *sql.Tx, intent SeatOperationIntent) (SeatCloseView, error) {
+	if intent.Operation != SeatOperationClose || !intent.valid() {
+		return SeatCloseView{}, ErrSeatOperationInvalid
+	}
+	var namespace string
+	if err := tx.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&namespace); err != nil {
+		return SeatCloseView{}, fmt.Errorf("%w: resolve tracker namespace: %w", ErrSeatOperationUnavailable, err)
+	}
+	if namespace != intent.TrackerNamespace {
+		return SeatCloseView{}, fmt.Errorf("%w: tracker namespace did not match", ErrSeatOperationUnavailable)
+	}
+	issue, err := GetIssueInTx(ctx, tx, intent.WorkItemID)
+	if err != nil {
+		return SeatCloseView{}, fmt.Errorf("%w: read close view: %w", ErrSeatOperationUnavailable, err)
+	}
+	if issue.ID != intent.WorkItemID {
+		return SeatCloseView{}, fmt.Errorf("%w: work item ID did not match exactly", ErrSeatOperationUnavailable)
+	}
+	var repoLabels []string
+	for _, label := range issue.Labels {
+		if strings.HasPrefix(label, "repo:") {
+			repoLabels = append(repoLabels, label)
+		}
+	}
+	slices.Sort(repoLabels)
+	return SeatCloseView{
+		ExpectedAcceptanceDigest: digestCloseClaimText(issue.AcceptanceCriteria),
+		ExpectedRepoLabelsDigest: digestCloseClaimText(strings.Join(repoLabels, "\n")),
+	}, nil
+}
+
 // SeatOperationApplyResult is either a committed readback or a new staged
 // publication. Empty PublicationTables means nothing was written and
 // ReadResult is settled (an exact committed receipt) or fenced_not_applied (a

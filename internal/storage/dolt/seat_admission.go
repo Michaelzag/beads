@@ -56,6 +56,18 @@ func (s *DoltStore) ReadSeatAdmission(ctx context.Context, intent issueops.SeatO
 	return result, err
 }
 
+// ReadSeatCloseView reads both close digests from one tracker transaction,
+// without touching the issue, seat fence, or receipt.
+func (s *DoltStore) ReadSeatCloseView(ctx context.Context, intent issueops.SeatOperationIntent) (issueops.SeatCloseView, error) {
+	var view issueops.SeatCloseView
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		view, err = issueops.ReadSeatCloseViewInTx(ctx, tx, intent)
+		return err
+	})
+	return view, err
+}
+
 // AdvanceSeatFence publishes an adjacent epoch transition for a protected move.
 func (s *DoltStore) AdvanceSeatFence(ctx context.Context, seatID string, expectedEpoch, nextEpoch int64, moveID string) (issueops.SeatFence, error) {
 	return s.publishSeatFence(ctx, issueops.SeatFence{SeatID: seatID, Epoch: nextEpoch, MoveID: moveID}, expectedEpoch, false)

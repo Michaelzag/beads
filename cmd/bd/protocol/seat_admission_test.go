@@ -328,6 +328,37 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 		t.Fatalf("unrelated issue changed by mismatched slug retry: %v", issue)
 	}
 
+	// An internal view returns only comparable digests, even when the issue
+	// is held by another seat. Only the guarded apply can settle a refusal.
+	wantView := map[string]any{
+		"expected_acceptance_digest":  digest(acceptance),
+		"expected_repo_labels_digest": digest("repo:Alpha\nrepo:beta"),
+	}
+	closeReadJSON := seatTestJSON(t, closeRead)
+	assertResult(admission(holder, "close-view", closeReadJSON, "--readonly"), wantView)
+	assertRefused("close-view mismatched process actor", admission(otherHolder, "close-view", closeReadJSON))
+	assertRefused("close-view actor flag override", admission(holder, "close-view", closeReadJSON, "--actor", holder))
+	fenceClose := seatTestWith(closeRead, map[string]any{"assignee_slug": seatFenceTestActor})
+	assertRefused("close-view fence actor", admission(seatFenceTestActor, "close-view", seatTestJSON(t, fenceClose)))
+	assertRefused("close-view claim", admission(holder, "close-view", claimJSON))
+	assertRefused("close-view with effect fields", admission(holder, "close-view", seatTestJSON(t, closeApply)))
+	for name, changed := range map[string]map[string]any{
+		"missing audit":   {"delivery_audit": nil},
+		"wrong namespace": {"tracker_namespace": "not_" + metadata.DoltDatabase},
+		"prefix alias":    {"work_item_id": id[:len(id)-1]},
+		"case alias":      {"work_item_id": strings.ToUpper(id)},
+		"unknown issue":   {"work_item_id": "unknown-issue"},
+	} {
+		assertRefused("close-view "+name, admission(holder, "close-view", seatTestJSON(t, seatTestWith(closeRead, changed))))
+	}
+	wrongSeatFields := map[string]any{"assignee_slug": otherHolder, "request_id": "request-close-wrong-seat"}
+	wrongSeatClose := seatTestWith(closeRead, wrongSeatFields)
+	assertResult(admission(otherHolder, "close-view", seatTestJSON(t, wrongSeatClose), "--readonly"), wantView)
+	assertResult(admission(otherHolder, "read", seatTestJSON(t, wrongSeatClose), "--readonly"), unknown)
+	wrongSeatRefusal := settled(wrongSeatClose, "refused")
+	wrongSeatRefusal["receipt"].(map[string]any)["reason"] = "custody_mismatch"
+	assertResult(admission(otherHolder, "apply", seatTestJSON(t, seatTestWith(closeApply, wrongSeatFields))), wrongSeatRefusal)
+
 	// Exact ordinary close, then readback without the effect fields.
 	assertResult(admission(holder, "read", seatTestJSON(t, closeRead)), map[string]any{"status": "unknown"})
 	assertResult(admission(holder, "apply", seatTestJSON(t, closeApply)), settled(closeRead, "closed"))
@@ -383,8 +414,9 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 		assertRefused(tc.name, fence(seatFenceTestActor, "provision-read", input, "--readonly"))
 	}
 	assertResult(fence(seatFenceTestActor, "read", readFence, "--readonly"), fenceRow(2, "move-0001"))
+	assertResult(admission(holder, "close-view", closeReadJSON, "--readonly"), wantView)
 	if after := readWitness(); after != before {
-		t.Fatalf("historical provision reads changed Dolt HEAD or metadata: %+v -> %+v", before, after)
+		t.Fatalf("guarded view reads changed Dolt HEAD or metadata: %+v -> %+v", before, after)
 	}
 
 	assertResult(admissionWithKey(keyFile, holder, "read", claimJSON, "--readonly"), settled(claim, "acquired"))

@@ -33,6 +33,7 @@ var errSeatWire = errors.New("invalid seat wire request")
 type seatAdmissionStore interface {
 	ApplySeatAdmission(ctx context.Context, intent issueops.SeatOperationIntent, conditions issueops.SeatCloseConditions, checkGate func(*types.Issue) error) (issueops.SeatOperationReadResult, error)
 	ReadSeatAdmission(ctx context.Context, intent issueops.SeatOperationIntent) (issueops.SeatOperationReadResult, error)
+	ReadSeatCloseView(ctx context.Context, intent issueops.SeatOperationIntent) (issueops.SeatCloseView, error)
 }
 
 // seatFenceStore is the local store surface for protected fence operations.
@@ -71,18 +72,19 @@ var (
 
 	// Emitted only after a successful store call and root cleanup.
 	seatAdmissionOutput seatAdmissionResponse
+	seatCloseViewOutput issueops.SeatCloseView
 	seatFenceOutput     issueops.SeatFence
 )
 
 var seatAdmissionCmd = &cobra.Command{
-	Use:          "seat-admission apply|read",
+	Use:          "seat-admission apply|read|close-view",
 	GroupID:      "issues",
 	Short:        "Apply or read one exact seat-admitted claim or close from stdin",
 	Hidden:       true,
 	SilenceUsage: true,
 	Args: func(cmd *cobra.Command, args []string) error {
-		if len(args) != 1 || (args[0] != "apply" && args[0] != "read") {
-			return fmt.Errorf("seat-admission requires exactly one mode: apply or read")
+		if len(args) != 1 || (args[0] != "apply" && args[0] != "read" && args[0] != "close-view") {
+			return fmt.Errorf("seat-admission requires exactly one mode: apply, read or close-view")
 		}
 		processActor, err := seatProcessActor(cmd)
 		if err != nil {
@@ -98,6 +100,9 @@ var seatAdmissionCmd = &cobra.Command{
 		req, err := decodeSeatAdmission(raw, args[0] == "apply")
 		if err != nil {
 			return err
+		}
+		if args[0] == "close-view" && req.intent.Operation != issueops.SeatOperationClose {
+			return fmt.Errorf("%w: close-view requires a close intent", errSeatWire)
 		}
 		if req.intent.Assignee != processActor {
 			return fmt.Errorf("seat-admission requires BEADS_ACTOR to equal the mapped assignee_slug")
@@ -120,6 +125,14 @@ var seatAdmissionCmd = &cobra.Command{
 		admissions, ok := seatLocalStore().(seatAdmissionStore)
 		if !ok {
 			return fmt.Errorf("configured store does not support seat-admission")
+		}
+		if args[0] == "close-view" {
+			view, err := admissions.ReadSeatCloseView(rootCtx, req.intent)
+			if err != nil {
+				return fmt.Errorf("seat-admission close-view: %w", err)
+			}
+			seatCloseViewOutput = view
+			return nil
 		}
 		var result issueops.SeatOperationReadResult
 		var err error
@@ -153,6 +166,10 @@ var seatAdmissionCmd = &cobra.Command{
 	PersistentPostRunE: func(cmd *cobra.Command, args []string) error {
 		// Finish root cleanup before emitting the typed result.
 		cmd.Root().PersistentPostRun(cmd, args)
+		if args[0] == "close-view" {
+			outputJSONRaw(seatCloseViewOutput)
+			return nil
+		}
 		outputJSONRaw(seatAdmissionOutput)
 		return nil
 	},
