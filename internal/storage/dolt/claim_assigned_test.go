@@ -3,6 +3,8 @@ package dolt
 import (
 	"database/sql"
 	"errors"
+	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -250,6 +252,203 @@ func TestClaimAssignedIssuePublicationFootprint(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestClaimAssignedIssuePublicationOverlapsManagedCommit pauses a real seat
+// claim after its transaction-local clean-root check and private claim writes,
+// publishes an unrelated managed edit from a second connection, then resumes
+// the seat with claimIssue's own publication step. The seat may refuse; if it
+// publishes, its commit must follow the foreign commit and contain only the
+// claim. The sequence below mirrors DoltStore.claimIssue, which has no pause
+// point of its own.
+func TestClaimAssignedIssuePublicationOverlapsManagedCommit(t *testing.T) {
+	store, cleanup := setupConcurrentTestStore(t)
+	defer cleanup()
+	ctx, cancel := testContext(t)
+	defer cancel()
+
+	const targetID, otherID, seat = "test-overlap-target", "test-overlap-unrelated", "seat-A"
+	const writerTitle = "writer edit"
+	publication := []string{"issues", "events", "metadata"}
+	targetGuard := storage.CloseGuardKey(targetID)
+	commitHash := regexp.MustCompile(`^[0-9a-v]{32}$`)
+
+	type issueSnap struct {
+		title, assignee string
+		status          types.Status
+		started         bool
+	}
+	// rev "" reads WORKING (or the querier's transaction); otherwise a commit hash.
+	asOf := func(rev string) string {
+		if rev == "" {
+			return ""
+		}
+		require.Regexp(t, commitHash, rev)
+		return fmt.Sprintf(" AS OF '%s'", rev)
+	}
+	count := func(q issueops.SQLQuerier, query string, args ...any) int {
+		t.Helper()
+		var n int
+		require.NoError(t, q.QueryRowContext(ctx, query, args...).Scan(&n), query)
+		return n
+	}
+	issueAt := func(q issueops.SQLQuerier, rev, id string) issueSnap {
+		t.Helper()
+		var s issueSnap
+		//nolint:gosec // G201: rev is a checked commit hash; AS OF takes a literal.
+		require.NoError(t, q.QueryRowContext(ctx, fmt.Sprintf(
+			"SELECT title, COALESCE(assignee, ''), status, started_at IS NOT NULL FROM issues%s WHERE id = ?", asOf(rev)),
+			id).Scan(&s.title, &s.assignee, &s.status, &s.started))
+		return s
+	}
+	claimedEvents := func(q issueops.SQLQuerier, rev string) int {
+		t.Helper()
+		//nolint:gosec // G201: rev is a checked commit hash; AS OF takes a literal.
+		return count(q, fmt.Sprintf(
+			"SELECT COUNT(*) FROM events%s WHERE issue_id = ? AND event_type = 'claimed'", asOf(rev)), targetID)
+	}
+	guardAt := func(rev string) string {
+		t.Helper()
+		var value string
+		//nolint:gosec // G201: rev is a checked commit hash; AS OF takes a literal.
+		require.NoError(t, store.db.QueryRowContext(ctx, fmt.Sprintf(
+			"SELECT COALESCE(MAX(value), '') FROM metadata%s WHERE `key` = ?", asOf(rev)), targetGuard).Scan(&value))
+		return value
+	}
+	diffCount := func(from, to, table, where string, args ...any) int {
+		t.Helper()
+		require.Regexp(t, commitHash, from)
+		require.Regexp(t, commitHash, to)
+		//nolint:gosec // G201: hashes are checked and tables are constants; dolt_diff takes literals.
+		return count(store.db, fmt.Sprintf(
+			"SELECT COUNT(*) FROM dolt_diff('%s', '%s', '%s') WHERE %s", from, to, table, where), args...)
+	}
+	head := func() string {
+		t.Helper()
+		hash, err := store.GetCurrentCommit(ctx)
+		require.NoError(t, err)
+		require.Regexp(t, commitHash, hash)
+		return hash
+	}
+	parents := func(hash string) []string {
+		t.Helper()
+		rows, err := store.db.QueryContext(ctx,
+			"SELECT parent_hash FROM dolt_commit_ancestors WHERE commit_hash = ? ORDER BY parent_index", hash)
+		require.NoError(t, err)
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var parent string
+			require.NoError(t, rows.Scan(&parent))
+			out = append(out, parent)
+		}
+		require.NoError(t, rows.Err())
+		return out
+	}
+	message := func(hash string) string {
+		t.Helper()
+		var msg string
+		require.NoError(t, store.db.QueryRowContext(ctx,
+			"SELECT message FROM dolt_log WHERE commit_hash = ?", hash).Scan(&msg))
+		return msg
+	}
+	cleanPublication := func(q issueops.SQLQuerier) int {
+		t.Helper()
+		return count(q, "SELECT COUNT(*) FROM dolt_status WHERE staged OR table_name IN ('issues', 'events', 'metadata')")
+	}
+
+	require.NoError(t, store.CreateIssue(ctx, &types.Issue{
+		ID: targetID, Title: "original", Assignee: seat, Status: types.StatusOpen, IssueType: types.TypeTask,
+	}, "operator"))
+	require.NoError(t, store.CreateIssue(ctx, &types.Issue{
+		ID: otherID, Title: "original", Status: types.StatusOpen, IssueType: types.TypeTask,
+	}, "operator"))
+
+	// Snapshot 0: committed baseline with a genuinely clean publication footprint.
+	h0 := head()
+	require.Zero(t, cleanPublication(store.db), "baseline must have nothing staged and no pending publication-table changes")
+	baseTarget := issueSnap{title: "original", assignee: seat, status: types.StatusOpen}
+	require.Equal(t, baseTarget, issueAt(store.db, h0, targetID))
+	require.Equal(t, "original", issueAt(store.db, h0, otherID).title)
+	require.Zero(t, claimedEvents(store.db, h0))
+	guard0 := guardAt(h0)
+
+	// Seat: the production claim in its own transaction, paused before DOLT_ADD.
+	seatTx, err := store.db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = seatTx.Rollback() }()
+	result, err := issueops.ClaimAssignedIssueInTx(ctx, seatTx, targetID, seat)
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	// Only a claim that passed RequireCleanSeatPublicationInTx carries these.
+	require.Equal(t, publication, result.PublicationTables)
+	require.Equal(t, types.StatusInProgress, issueAt(seatTx, "", targetID).status, "seat staged its claim privately")
+	require.Equal(t, 1, claimedEvents(seatTx, ""))
+	require.Zero(t, count(seatTx, "SELECT COUNT(*) FROM dolt_status WHERE staged"), "seat must pause before DOLT_ADD")
+	require.Equal(t, h0, head(), "paused seat must not have published")
+	require.Equal(t, baseTarget, issueAt(store.db, "", targetID), "paused seat claim leaked to WORKING")
+	require.Zero(t, claimedEvents(store.db, ""))
+
+	// Snapshot 1: a managed writer on the second connection publishes its own edit.
+	require.NoError(t, store.UpdateIssue(ctx, otherID, map[string]interface{}{"title": writerTitle}, "operator"))
+	hw := head()
+	require.NotEqual(t, h0, hw, "managed writer must publish its own commit")
+	require.Equal(t, []string{h0}, parents(hw))
+	require.Equal(t, "bd: update "+otherID, message(hw))
+	require.Equal(t, 1, diffCount(h0, hw, "issues",
+		"to_id = ? AND diff_type = 'modified' AND from_title = 'original' AND to_title = ?", otherID, writerTitle))
+	require.Zero(t, diffCount(h0, hw, "issues", "COALESCE(to_id, from_id) <> ?", otherID), "writer published another issue row")
+	require.Zero(t, diffCount(h0, hw, "events", "COALESCE(to_issue_id, from_issue_id) <> ?", otherID), "writer published another issue's event")
+	require.Zero(t, diffCount(h0, hw, "metadata", "COALESCE(to_key, from_key) = ?", targetGuard), "writer published the seat's guard")
+	require.Equal(t, baseTarget, issueAt(store.db, hw, targetID))
+	require.Equal(t, writerTitle, issueAt(store.db, hw, otherID).title)
+	require.Zero(t, cleanPublication(store.db), "writer left publication changes pending")
+	// The seat still holds its stale private snapshot: a blind publication
+	// of it would revert the writer's edit.
+	var seatHead string
+	require.NoError(t, seatTx.QueryRowContext(ctx, "SELECT DOLT_HASHOF('HEAD')").Scan(&seatHead))
+	require.Equal(t, h0, seatHead, "seat transaction must still be based on the baseline commit")
+	require.Equal(t, "original", issueAt(seatTx, "", otherID).title)
+
+	// Resume the seat with claimIssue's publication step and table list.
+	seatErr := store.doltAddAndCommitInTx(ctx, seatTx, result.PublicationTables, fmt.Sprintf("bd: claim %s", targetID))
+	if seatErr == nil {
+		seatErr = seatTx.Commit()
+	}
+	_ = seatTx.Rollback()
+
+	// Snapshot 2: final HEAD.
+	hf := head()
+	t.Logf("snapshots: baseline=%s writer=%s final=%s seat error=%v", h0, hw, hf, seatErr)
+	for _, rev := range []string{"", hf} {
+		require.Equal(t, writerTitle, issueAt(store.db, rev, otherID).title, "writer edit lost at %q", rev)
+	}
+	require.Zero(t, cleanPublication(store.db), "seat left publication changes pending")
+
+	if seatErr != nil {
+		require.Equal(t, hw, hf, "refused seat must not publish")
+		for _, rev := range []string{"", hf} {
+			require.Equal(t, baseTarget, issueAt(store.db, rev, targetID), "refused seat changed the target at %q", rev)
+			require.Zero(t, claimedEvents(store.db, rev), "refused seat left a claim event at %q", rev)
+		}
+		require.Equal(t, guard0, guardAt(""), "refused seat bumped the target guard")
+		return
+	}
+
+	require.Equal(t, []string{hw}, parents(hf), "seat commit must follow the writer's commit")
+	require.Equal(t, "bd: claim "+targetID, message(hf))
+	require.Zero(t, count(store.db,
+		"SELECT COUNT(*) FROM dolt_diff WHERE commit_hash = ? AND table_name NOT IN ('issues', 'events', 'metadata')", hf),
+		"seat commit touched a table outside its publication footprint")
+	require.Zero(t, diffCount(hw, hf, "issues", "COALESCE(to_id, from_id) <> ?", targetID), "seat commit carried another issue row")
+	require.Equal(t, 1, diffCount(hw, hf, "issues",
+		"to_id = ? AND diff_type = 'modified' AND from_status = 'open' AND to_status = 'in_progress'", targetID))
+	require.Zero(t, diffCount(hw, hf, "events", "COALESCE(to_issue_id, from_issue_id) <> ?", targetID), "seat commit carried another issue's event")
+	require.Equal(t, 1, diffCount(hw, hf, "events",
+		"to_issue_id = ? AND diff_type = 'added' AND to_event_type = 'claimed'", targetID))
+	require.Zero(t, diffCount(hw, hf, "metadata", "COALESCE(to_key, from_key) <> ?", targetGuard), "seat commit carried foreign metadata")
+	require.Equal(t, issueSnap{title: "original", assignee: seat, status: types.StatusInProgress, started: true}, issueAt(store.db, hf, targetID))
+	require.Equal(t, 1, claimedEvents(store.db, hf))
 }
 
 func TestClaimAssignedIssueLosesToConcurrentUnassignment(t *testing.T) {
