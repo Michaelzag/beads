@@ -35,11 +35,10 @@ var claimAssignedCmd = &cobra.Command{
 		if !ok {
 			return fmt.Errorf("configured store does not support claim-assigned")
 		}
-		changed, err := claimer.ClaimAssignedIssue(rootCtx, args[0], actor)
+		_, err := claimer.ClaimAssignedIssue(rootCtx, args[0], actor)
 		if err != nil {
 			return fmt.Errorf("claiming %s: %w", args[0], err)
 		}
-		commandDidWrite.Store(changed)
 		return nil
 	},
 }

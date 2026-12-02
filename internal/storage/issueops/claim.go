@@ -17,6 +17,9 @@ type ClaimResult struct {
 	OldIssue *types.Issue
 	IsWisp   bool
 	Changed  bool
+	// PublicationTables is set for a performed assigned claim only. The
+	// backend must stage exactly these tables, which were checked before writing.
+	PublicationTables []string
 }
 
 // ClaimIssueInTx atomically claims an issue using compare-and-swap semantics.
@@ -61,6 +64,29 @@ func claimIssueInTx(ctx context.Context, tx *sql.Tx, id string, actor string, as
 	}
 	if assignedOnly && oldIssue.ID != id {
 		return nil, fmt.Errorf("%w: no issue with exact ID %q", storage.ErrNotFound, id)
+	}
+	var publicationTables []string
+	if assignedOnly {
+		// Refuse or replay without a write when this snapshot proves no
+		// claim can occur. Keep the exact-ID and actor CAS on the write path.
+		switch {
+		case oldIssue.Assignee == "":
+			return nil, fmt.Errorf("%w: issue is unassigned", storage.ErrNotClaimable)
+		case oldIssue.Assignee != actor:
+			return nil, fmt.Errorf("%w by %s", storage.ErrAlreadyClaimed, oldIssue.Assignee)
+		case oldIssue.Status == types.StatusInProgress:
+			return &ClaimResult{OldIssue: oldIssue, IsWisp: isWisp}, nil
+		case oldIssue.Status != types.StatusOpen:
+			return nil, fmt.Errorf("%w: status %s", storage.ErrNotClaimable, oldIssue.Status)
+		}
+		publicationTables = []string{"issues", "events", "metadata"}
+		if isWisp {
+			// Wisp tables are ignored; close guards update tracked metadata.
+			publicationTables = []string{"metadata"}
+		}
+		if err := RequireCleanSeatPublicationInTx(ctx, tx, publicationTables...); err != nil {
+			return nil, err
+		}
 	}
 
 	// Capture graph readers before the CAS, but only use the result if the
@@ -158,7 +184,7 @@ func claimIssueInTx(ctx context.Context, tx *sql.Tx, id string, actor string, as
 		return nil, fmt.Errorf("failed to record claim event: %w", err)
 	}
 
-	return &ClaimResult{OldIssue: oldIssue, IsWisp: isWisp, Changed: true}, nil
+	return &ClaimResult{OldIssue: oldIssue, IsWisp: isWisp, Changed: true, PublicationTables: publicationTables}, nil
 }
 
 // ClaimReadyIssueInTx claims the first currently ready issue matching filter in

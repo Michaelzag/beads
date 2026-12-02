@@ -32,6 +32,16 @@ func (s *EmbeddedDoltStore) ClaimAssignedIssue(ctx context.Context, id string, a
 			return err
 		}
 		changed = result.Changed
+		if changed {
+			for _, table := range result.PublicationTables {
+				if _, err := tx.ExecContext(ctx, "CALL DOLT_ADD(?)", table); err != nil {
+					return fmt.Errorf("dolt add %s: %w", table, err)
+				}
+			}
+			if _, err := tx.ExecContext(ctx, "CALL DOLT_COMMIT('-m', ?)", fmt.Sprintf("bd: claim %s", id)); err != nil {
+				return fmt.Errorf("dolt commit claim issue: %w", err)
+			}
+		}
 		return nil
 	})
 	return changed && err == nil, err

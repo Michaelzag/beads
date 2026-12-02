@@ -106,8 +106,8 @@ func (s *DoltStore) runDoltTransaction(ctx context.Context, fn func(storage.Tran
 		return err
 	}
 
-	// Publish the working set before calling DOLT_ADD/DOLT_COMMIT. Do not
-	// move version publication into the generic SQL transaction (#hq-3paz0m).
+	// Publish the working set before the separate stage-and-publish
+	// transaction (#hq-3paz0m). A history error must not roll back the write.
 	if err := sqlTx.Commit(); err != nil {
 		if create != nil && !isSerializationError(err) {
 			create.CommitUncertain = err
@@ -115,7 +115,21 @@ func (s *DoltStore) runDoltTransaction(ctx context.Context, fn func(storage.Tran
 		}
 		return fmt.Errorf("sql commit: %w", err)
 	}
-	err = versioncontrolops.StageAndCommit(ctx, conn, tx.dirty.DirtyTables(), commitMsg, s.commitAuthorString())
+	if tables := tx.dirty.DirtyTables(); commitMsg != "" && len(tables) > 0 {
+		historyTx, beginErr := conn.BeginTx(ctx, nil)
+		switch {
+		case beginErr != nil:
+			err = fmt.Errorf("begin Dolt history transaction: %w", beginErr)
+		default:
+			defer func() { _ = historyTx.Rollback() }()
+			err = versioncontrolops.StageAndCommit(ctx, historyTx, tables, commitMsg, s.commitAuthorString())
+			if err == nil {
+				if commitErr := historyTx.Commit(); commitErr != nil {
+					err = fmt.Errorf("dolt commit: %w", commitErr)
+				}
+			}
+		}
+	}
 	if create != nil {
 		create.HistoryWarning = err
 		return nil

@@ -2,6 +2,7 @@ package versioncontrolops
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 
@@ -33,23 +34,22 @@ func (t *DirtyTableTracker) DirtyTables() map[string]bool {
 }
 
 // StageAndCommit stages only the specified dirty tables and creates a Dolt
-// version commit. conn must be a non-transactional database connection (the
-// SQL transaction should already be committed before calling this).
+// version commit inside the caller's SQL transaction.
 //
 // If commitMsg is empty, no commit is created. "Nothing to commit" errors
 // are treated as benign (e.g., all writes were to dolt-ignored tables).
-func StageAndCommit(ctx context.Context, conn DBConn, dirtyTables map[string]bool, commitMsg, author string) error {
+func StageAndCommit(ctx context.Context, tx *sql.Tx, dirtyTables map[string]bool, commitMsg, author string) error {
 	if commitMsg == "" || len(dirtyTables) == 0 {
 		return nil
 	}
 
 	for table := range dirtyTables {
-		if _, err := conn.ExecContext(ctx, "CALL DOLT_ADD(?)", table); err != nil {
+		if _, err := tx.ExecContext(ctx, "CALL DOLT_ADD(?)", table); err != nil {
 			return fmt.Errorf("dolt add %s: %w", table, err)
 		}
 	}
 
-	_, err := conn.ExecContext(ctx, "CALL DOLT_COMMIT('-m', ?, '--author', ?)", commitMsg, author)
+	_, err := tx.ExecContext(ctx, "CALL DOLT_COMMIT('-m', ?, '--author', ?)", commitMsg, author)
 	if err != nil && !issueops.IsNothingToCommitError(err) {
 		return fmt.Errorf("dolt commit: %w", err)
 	}
