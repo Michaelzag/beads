@@ -16,6 +16,7 @@ import (
 type ClaimResult struct {
 	OldIssue *types.Issue
 	IsWisp   bool
+	Changed  bool
 }
 
 // ClaimIssueInTx atomically claims an issue using compare-and-swap semantics.
@@ -26,16 +27,40 @@ type ClaimResult struct {
 // success (supports agent retry workflows).
 // Routes to the correct table (issues/wisps) automatically.
 // The caller is responsible for Dolt versioning (DOLT_ADD/COMMIT) if needed.
-//
-//nolint:gosec // G201: table names come from WispTableRouting (hardcoded constants)
 func ClaimIssueInTx(ctx context.Context, tx *sql.Tx, id string, actor string) (*ClaimResult, error) {
+	return claimIssueInTx(ctx, tx, id, actor, false)
+}
+
+// ClaimAssignedIssueInTx claims an exact ID only when already assigned to the actor.
+// Unlike ClaimIssueInTx, it never changes the assignee.
+func ClaimAssignedIssueInTx(ctx context.Context, tx *sql.Tx, id string, actor string) (*ClaimResult, error) {
+	if actor == "" {
+		return nil, fmt.Errorf("%w: claiming an assigned issue requires a nonempty actor", storage.ErrNotClaimable)
+	}
+	return claimIssueInTx(ctx, tx, id, actor, true)
+}
+
+//nolint:gosec // G201: SQL fragments are hardcoded and table names come from WispTableRouting.
+func claimIssueInTx(ctx context.Context, tx *sql.Tx, id string, actor string, assignedOnly bool) (*ClaimResult, error) {
 	isWisp := IsActiveWispInTx(ctx, tx, id)
-	issueTable, _, eventTable, _ := WispTableRouting(isWisp)
+	issueTable, labelTable, eventTable, _ := WispTableRouting(isWisp)
 
 	// Read old issue inside the transaction for event recording.
-	oldIssue, err := GetIssueInTx(ctx, tx, id)
+	var oldIssue *types.Issue
+	var err error
+	if assignedOnly {
+		if err := rejectCrossTableIDInTx(ctx, tx, id, isWisp); err != nil {
+			return nil, err
+		}
+		oldIssue, err = getIssueFromTableInTx(ctx, tx, issueTable, labelTable, id)
+	} else {
+		oldIssue, err = GetIssueInTx(ctx, tx, id)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get issue for claim: %w", err)
+	}
+	if assignedOnly && oldIssue.ID != id {
+		return nil, fmt.Errorf("%w: no issue with exact ID %q", storage.ErrNotFound, id)
 	}
 
 	// Capture graph readers before the CAS, but only use the result if the
@@ -56,22 +81,27 @@ func ClaimIssueInTx(ctx context.Context, tx *sql.Tx, id string, actor string) (*
 	// Conditional UPDATE: only succeeds while the issue is still claimable.
 	// Also set started_at on first transition to in_progress (GH#2796); preserve
 	// any existing value so re-claims don't overwrite the original start time.
-	var (
-		result sql.Result
-	)
-	if oldIssue.StartedAt == nil {
-		result, err = tx.ExecContext(ctx, fmt.Sprintf(`
-			UPDATE %s
-			SET assignee = ?, status = 'in_progress', updated_at = ?, started_at = ?
-			WHERE id = ? AND status = 'open' AND (assignee = '' OR assignee IS NULL OR assignee = ?)
-		`, issueTable), actor, now, now, id, actor)
+	set := "assignee = ?, status = 'in_progress', updated_at = ?"
+	args := make([]any, 0, 5)
+	where := "id = ? AND status = 'open' AND (assignee = '' OR assignee IS NULL OR assignee = ?)"
+	if assignedOnly {
+		set = "status = 'in_progress', updated_at = ?"
+		args = append(args, now)
+		// SQL's default collation can equate distinct actor or ID spellings.
+		where = "id = ? AND status = 'open' AND CAST(id AS BINARY) = CAST(? AS BINARY) AND CAST(assignee AS BINARY) = CAST(? AS BINARY)"
 	} else {
-		result, err = tx.ExecContext(ctx, fmt.Sprintf(`
-			UPDATE %s
-			SET assignee = ?, status = 'in_progress', updated_at = ?
-			WHERE id = ? AND status = 'open' AND (assignee = '' OR assignee IS NULL OR assignee = ?)
-		`, issueTable), actor, now, id, actor)
+		args = append(args, actor, now)
 	}
+	if oldIssue.StartedAt == nil {
+		set += ", started_at = ?"
+		args = append(args, now)
+	}
+	args = append(args, id)
+	if assignedOnly {
+		args = append(args, id)
+	}
+	args = append(args, actor)
+	result, err := tx.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET %s WHERE %s", issueTable, set, where), args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to claim issue: %w", err)
 	}
@@ -103,6 +133,9 @@ func ClaimIssueInTx(ctx context.Context, tx *sql.Tx, id string, actor string) (*
 		if assignee != "" && assignee != actor {
 			return nil, fmt.Errorf("%w by %s", storage.ErrAlreadyClaimed, assignee)
 		}
+		if assignedOnly && assignee == "" {
+			return nil, fmt.Errorf("%w: issue is unassigned", storage.ErrNotClaimable)
+		}
 		return nil, fmt.Errorf("%w: status %s", storage.ErrNotClaimable, currentStatus)
 	}
 
@@ -125,7 +158,7 @@ func ClaimIssueInTx(ctx context.Context, tx *sql.Tx, id string, actor string) (*
 		return nil, fmt.Errorf("failed to record claim event: %w", err)
 	}
 
-	return &ClaimResult{OldIssue: oldIssue, IsWisp: isWisp}, nil
+	return &ClaimResult{OldIssue: oldIssue, IsWisp: isWisp, Changed: true}, nil
 }
 
 // ClaimReadyIssueInTx claims the first currently ready issue matching filter in
