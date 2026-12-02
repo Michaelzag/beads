@@ -21,7 +21,7 @@ const (
 	// seatFenceActor is the dedicated process identity for every fence
 	// command. It never acts for an admission, and no admission actor can
 	// move, provision or read a fence.
-	seatFenceActor = "atlas-seat-fence"
+	seatFenceActor = "atlas:seat-fence"
 
 	// seatWireMaxBytes bounds one stdin request. A receipt is at most 16 KiB.
 	seatWireMaxBytes = 64 * 1024
@@ -35,11 +35,12 @@ type seatAdmissionStore interface {
 	ReadSeatAdmission(ctx context.Context, intent issueops.SeatOperationIntent) (issueops.SeatOperationReadResult, error)
 }
 
-// seatFenceStore is the local store surface for protected fence moves.
+// seatFenceStore is the local store surface for protected fence operations.
 type seatFenceStore interface {
 	AdvanceSeatFence(ctx context.Context, seatID string, expectedEpoch, nextEpoch int64, moveID string) (issueops.SeatFence, error)
 	ReadSeatFence(ctx context.Context, seatID string) (issueops.SeatFence, error)
 	ProvisionSeatFence(ctx context.Context, seatID string, targetEpoch int64, provisioningID string) (issueops.SeatFence, error)
+	ReadProvisionedSeatFence(ctx context.Context, seatID, provisioningID string) (issueops.SeatFence, error)
 }
 
 type seatAdmissionRequest struct {
@@ -158,14 +159,14 @@ var seatAdmissionCmd = &cobra.Command{
 }
 
 var seatFenceCmd = &cobra.Command{
-	Use:          "seat-fence advance|read|provision",
+	Use:          "seat-fence advance|read|provision|provision-read",
 	GroupID:      "issues",
 	Short:        "Advance, read or provision one seat fence from stdin",
 	Hidden:       true,
 	SilenceUsage: true,
 	Args: func(cmd *cobra.Command, args []string) error {
-		if len(args) != 1 || (args[0] != "advance" && args[0] != "read" && args[0] != "provision") {
-			return fmt.Errorf("seat-fence requires exactly one mode: advance, read or provision")
+		if len(args) != 1 || (args[0] != "advance" && args[0] != "read" && args[0] != "provision" && args[0] != "provision-read") {
+			return fmt.Errorf("seat-fence requires exactly one mode: advance, read, provision or provision-read")
 		}
 		processActor, err := seatProcessActor(cmd)
 		if err != nil {
@@ -190,7 +191,8 @@ var seatFenceCmd = &cobra.Command{
 			return err
 		}
 		mode := args[0]
-		if mode != "read" {
+		mutating := mode == "advance" || mode == "provision"
+		if mutating {
 			CheckReadonly("seat-fence " + mode)
 		}
 		fences, ok := seatLocalStore().(seatFenceStore)
@@ -207,13 +209,16 @@ var seatFenceCmd = &cobra.Command{
 		case "provision":
 			want = issueops.SeatFence{SeatID: req.seatID, Epoch: req.targetEpoch, MoveID: req.provisioningID}
 			row, err = fences.ProvisionSeatFence(rootCtx, req.seatID, req.targetEpoch, req.provisioningID)
+		case "provision-read":
+			row, err = fences.ReadProvisionedSeatFence(rootCtx, req.seatID, req.provisioningID)
 		default:
 			row, err = fences.ReadSeatFence(rootCtx, req.seatID)
 		}
 		if err != nil {
 			return fmt.Errorf("seat-fence %s: %w", mode, err)
 		}
-		if row.SeatID != req.seatID || row.Epoch <= 0 || row.MoveID == "" || (mode != "read" && row != want) {
+		if row.SeatID != req.seatID || row.Epoch <= 0 || row.MoveID == "" ||
+			(mutating && row != want) || (mode == "provision-read" && row.MoveID != req.provisioningID) {
 			return fmt.Errorf("seat-fence %s: store returned a row that does not match the request", mode)
 		}
 		seatFenceOutput = row
@@ -373,6 +378,8 @@ func decodeSeatFence(raw []byte, mode string) (seatFenceRequest, error) {
 	case "provision":
 		fields["provisioning_id"] = &req.provisioningID
 		fields["target_epoch"] = &req.targetEpoch
+	case "provision-read":
+		fields["provisioning_id"] = &req.provisioningID
 	}
 	if err := decodeSeatWireObject(raw, fields, nil); err != nil {
 		return seatFenceRequest{}, err
@@ -384,6 +391,8 @@ func decodeSeatFence(raw []byte, mode string) (seatFenceRequest, error) {
 		return seatFenceRequest{}, fmt.Errorf("%w: advance requires one adjacent move from a positive epoch", errSeatWire)
 	case mode == "provision" && (req.targetEpoch <= 0 || req.provisioningID == ""):
 		return seatFenceRequest{}, fmt.Errorf("%w: provision requires a positive target epoch and provisioning_id", errSeatWire)
+	case mode == "provision-read" && req.provisioningID == "":
+		return seatFenceRequest{}, fmt.Errorf("%w: provision-read requires provisioning_id", errSeatWire)
 	}
 	return req, nil
 }

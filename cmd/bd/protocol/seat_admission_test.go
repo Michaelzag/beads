@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,9 +17,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/steveyegge/beads/internal/storage/doltutil"
 )
 
-const seatFenceTestActor = "atlas-seat-fence"
+const seatFenceTestActor = "atlas:seat-fence"
 
 type seatTestRun struct {
 	stdout, stderr string
@@ -214,6 +217,9 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	readFence := seatTestJSON(t, map[string]any{"seat_id": seatID})
 	assertResult(fence(seatFenceTestActor, "read", readFence), fenceRow(1, "provision-0001"))
 	assertResult(fence(seatFenceTestActor, "read", readFence, "--readonly"), fenceRow(1, "provision-0001"))
+	provisionRead := map[string]any{"seat_id": seatID, "provisioning_id": "provision-0001"}
+	provisionReadJSON := seatTestJSON(t, provisionRead)
+	assertResult(fence(seatFenceTestActor, "provision-read", provisionReadJSON), fenceRow(1, "provision-0001"))
 
 	// Early actor refusals run before any store work.
 	claimJSON := seatTestJSON(t, claim)
@@ -223,9 +229,14 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	assertRefused("actor flag override", admission(holder, "apply", claimJSON, "--actor", holder))
 	fenceAssignee := seatTestJSON(t, seatTestWith(claim, map[string]any{"assignee_slug": seatFenceTestActor}))
 	assertRefused("fence actor admission", admission(seatFenceTestActor, "apply", fenceAssignee))
+	assertRefused("fence actor admission read", admission(seatFenceTestActor, "read", fenceAssignee))
+	assertRefused("admission actor fence provision", fence(holder, "provision", provision))
 	assertRefused("admission actor fence read", fence(holder, "read", readFence))
 	assertRefused("missing fence actor", fence("", "read", readFence))
 	assertRefused("fence actor flag override", fence(seatFenceTestActor, "read", readFence, "--actor", seatFenceTestActor))
+	assertRefused("admission actor provision-read", fence(holder, "provision-read", provisionReadJSON))
+	assertRefused("missing provision-read actor", fence("", "provision-read", provisionReadJSON))
+	assertRefused("provision-read actor flag override", fence(seatFenceTestActor, "provision-read", provisionReadJSON, "--actor", seatFenceTestActor))
 
 	// Early wire refusals: mode, size, encoding and exact keys.
 	assertRefused("unknown admission mode", admission(holder, "apply-close", claimJSON))
@@ -273,6 +284,12 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 		assertRefused(name, fence(seatFenceTestActor, "advance", stdin))
 	}
 	assertRefused("read with provision keys", fence(seatFenceTestActor, "read", provision))
+	assertRefused("provision-read without provisioning_id", fence(seatFenceTestActor, "provision-read", readFence))
+	assertRefused("provision-read with target_epoch", fence(seatFenceTestActor, "provision-read", provision))
+	for _, field := range []string{"expected_epoch", "next_epoch", "move_id", "key_file"} {
+		input := seatTestJSON(t, seatTestWith(provisionRead, map[string]any{field: "extra"}))
+		assertRefused("provision-read with "+field, fence(seatFenceTestActor, "provision-read", input))
+	}
 
 	// Writes honor read-only mode; lookups stay available.
 	assertRefused("readonly apply", admission(holder, "apply", claimJSON, "--readonly"))
@@ -329,6 +346,47 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	assertRefused("admission actor advance", fence(holder, "advance", move))
 	assertResult(fence(seatFenceTestActor, "advance", move), fenceRow(2, "move-0001"))
 	assertResult(fence(seatFenceTestActor, "read", readFence), fenceRow(2, "move-0001"))
+
+	// The historical read returns the original tuple even after a genuine
+	// move changed the current epoch and operation, without publishing anything.
+	dsn := doltutil.ServerDSN{Host: "127.0.0.1", Port: testDoltPort, User: "root", Database: metadata.DoltDatabase}
+	db, err := sql.Open("mysql", dsn.String())
+	if err != nil {
+		t.Fatalf("open disposable Dolt witness: %v", err)
+	}
+	defer db.Close()
+	type provisionReadWitness struct {
+		head          string
+		dirtyMetadata int
+	}
+	readWitness := func() provisionReadWitness {
+		t.Helper()
+		var witness provisionReadWitness
+		if err := db.QueryRowContext(t.Context(), `SELECT DOLT_HASHOF('HEAD'),
+			(SELECT COUNT(*) FROM dolt_status WHERE table_name = 'metadata')`).
+			Scan(&witness.head, &witness.dirtyMetadata); err != nil || witness.head == "" {
+			t.Fatalf("read Dolt HEAD and metadata status: %+v (%v)", witness, err)
+		}
+		return witness
+	}
+	before := readWitness()
+	if before.dirtyMetadata != 0 {
+		t.Fatalf("expected clean metadata after publishing the move: %+v", before)
+	}
+	assertResult(fence(seatFenceTestActor, "provision-read", provisionReadJSON, "--readonly"), fenceRow(1, "provision-0001"))
+	for _, tc := range []struct{ name, seat, id string }{
+		{"wrong seat", seatID + "-other", "provision-0001"},
+		{"unknown provision", seatID, "provision-unknown"},
+		{"move ID", seatID, "move-0001"},
+	} {
+		input := seatTestJSON(t, map[string]any{"seat_id": tc.seat, "provisioning_id": tc.id})
+		assertRefused(tc.name, fence(seatFenceTestActor, "provision-read", input, "--readonly"))
+	}
+	assertResult(fence(seatFenceTestActor, "read", readFence, "--readonly"), fenceRow(2, "move-0001"))
+	if after := readWitness(); after != before {
+		t.Fatalf("historical provision reads changed Dolt HEAD or metadata: %+v -> %+v", before, after)
+	}
+
 	assertResult(admissionWithKey(keyFile, holder, "read", claimJSON, "--readonly"), settled(claim, "acquired"))
 	assertResult(admissionWithKey(keyFile, holder, "read", seatTestJSON(t, closeRead), "--readonly"), settled(closeRead, "closed"))
 	assertRefused("post-move read mismatched assignee_slug after committed claim", admissionWithKey(keyFile, otherHolder, "read", wrongSlugClaim, "--readonly"))

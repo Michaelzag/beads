@@ -153,6 +153,21 @@ func (s *DoltStore) ReadSeatFence(ctx context.Context, seatID string) (issueops.
 	return fence, err
 }
 
+// ReadProvisionedSeatFence returns the original committed provision tuple even
+// when a newer operation has replaced the seat's current fence.
+func (s *DoltStore) ReadProvisionedSeatFence(ctx context.Context, seatID, provisioningID string) (issueops.SeatFence, error) {
+	var fence issueops.SeatFence
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+		hash, err := s.seatFenceHeadInTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		fence, err = issueops.ReadProvisionedSeatFenceAtCommitInTx(ctx, tx, seatID, provisioningID, hash)
+		return err
+	})
+	return fence, err
+}
+
 func (s *DoltStore) seatFenceHeadInTx(ctx context.Context, tx *sql.Tx) (string, error) {
 	var namespace, hash string
 	if err := tx.QueryRowContext(ctx, "SELECT DATABASE(), DOLT_HASHOF('HEAD')").Scan(&namespace, &hash); err != nil {

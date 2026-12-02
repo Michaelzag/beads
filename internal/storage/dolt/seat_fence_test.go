@@ -320,6 +320,48 @@ func TestSeatFenceProvision(t *testing.T) {
 	assertSeatFenceTestCommit(t, ctx, store, provisioned, issueops.SeatFence{SeatID: seatID, Epoch: 10, MoveID: "adjacent-catch-up"})
 }
 
+func TestReadProvisionedSeatFenceRejectsCorruptBinding(t *testing.T) {
+	store, cleanup := setupTestStore(t)
+	defer cleanup()
+	ctx, cancel := testContext(t)
+	defer cancel()
+	const seatID, provisionID = "registered-seat-corrupt-provision", "provision"
+	want := issueops.SeatFence{SeatID: seatID, Epoch: 4, MoveID: provisionID}
+	if got, err := store.ProvisionSeatFence(ctx, seatID, want.Epoch, provisionID); err != nil || got != want {
+		t.Fatalf("publish provision: got (%+v, %v), want %+v", got, err, want)
+	}
+	head := seatFenceTestHead(t, ctx, store)
+
+	// The working-only corruption must not shadow the committed binding.
+	key := fmt.Sprintf("_seat_fence_v1:%x", sha256.Sum256([]byte(seatID)))
+	bindingKey := fmt.Sprintf("_seat_fence_operation_v1:%x", sha256.Sum256([]byte(key+provisionID)))
+	tx := beginSeatFenceTestTx(t, ctx, store)
+	const invalid = `{"kind":"provision","expected_epoch":4,"target_epoch":4}`
+	if _, err := tx.ExecContext(ctx, "UPDATE metadata SET value = ? WHERE `key` = ?", invalid, bindingKey); err != nil {
+		t.Fatalf("corrupt working provision binding: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("persist working-only corruption: %v", err)
+	}
+	if got := seatFenceTestHead(t, ctx, store); got != head {
+		t.Fatalf("corruption fixture changed HEAD: %s -> %s", head, got)
+	}
+	if got, err := store.ReadProvisionedSeatFence(ctx, seatID, provisionID); err != nil || got != want {
+		t.Fatalf("read with corrupt working binding: got (%+v, %v), want %+v", got, err, want)
+	}
+
+	// Once corruption is committed, fail closed rather than returning the
+	// current fence or falling back to an older version of the binding.
+	tx = beginSeatFenceTestTx(t, ctx, store)
+	stageSeatFenceTestMetadata(t, ctx, tx)
+	if err := commitSeatFenceTestTx(ctx, tx); err != nil {
+		t.Fatalf("publish corrupt provision binding: %v", err)
+	}
+	if got, err := store.ReadProvisionedSeatFence(ctx, seatID, provisionID); got != (issueops.SeatFence{}) || !errors.Is(err, issueops.ErrSeatFenceUnavailable) {
+		t.Fatalf("read corrupt committed binding: got (%+v, %v), want zero fence and unavailable", got, err)
+	}
+}
+
 func TestSeatFenceProvisionRejectsUnpublishedState(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()

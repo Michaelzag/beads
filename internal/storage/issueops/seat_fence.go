@@ -35,7 +35,7 @@ var (
 	seatFenceCommitHash = regexp.MustCompile(`^[0-9a-v]{32}$`)
 )
 
-// SeatFence is the current epoch and last operation for an exact registered seat ID.
+// SeatFence identifies the epoch and operation for an exact registered seat ID.
 // The seat ID is immutable; callers must not substitute a seat slug.
 // MoveID retains its existing wire name and holds either a move or a provisioning ID.
 type SeatFence struct {
@@ -197,28 +197,52 @@ func LookupSeatFenceAtCommitInTx(ctx context.Context, tx *sql.Tx, seatID, commit
 // epoch for a provision retry. The caller must supply the current fence read
 // at this same commit, and only call when its ID and epoch match the request.
 func ReadSeatFenceProvisionReplayEpochAtCommitInTx(ctx context.Context, tx *sql.Tx, current SeatFence, commitHash string) (int64, error) {
-	if !validSeatFenceID(current.SeatID) || !validSeatFenceID(current.MoveID) || current.Epoch <= 0 || !seatFenceCommitHash.MatchString(commitHash) {
+	if current.Epoch <= 0 {
 		return 0, fmt.Errorf("%w: exact provision coordinates and full commit hash required", ErrSeatFenceUnavailable)
 	}
-	// nolint:gosec // G201: the validated hash is safe as a literal; AS OF requires a literal.
-	query := "SELECT `key`, value FROM metadata AS OF '" + commitHash + "' WHERE `key` = ?"
-	value, err := readSeatFenceValueInTx(ctx, tx, query, seatFenceOperationKey(seatFenceKey(current.SeatID), current.MoveID))
-	if err == sql.ErrNoRows {
-		return 0, fmt.Errorf("%w: no binding for current provision", ErrSeatFenceUnavailable)
-	}
+	binding, err := readSeatFenceProvisionBindingAtCommitInTx(ctx, tx, current.SeatID, current.MoveID, commitHash)
 	if err != nil {
 		return 0, err
 	}
-	var binding seatFenceOperation
-	if err := json.Unmarshal([]byte(value), &binding); err != nil {
-		return 0, fmt.Errorf("%w: decode provision binding: %w", ErrSeatFenceUnavailable, err)
-	}
-	canonical, err := json.Marshal(binding)
-	if err != nil || string(canonical) != value || binding.Kind != seatFenceProvision ||
-		binding.TargetEpoch != current.Epoch || binding.ExpectedEpoch < 0 || binding.ExpectedEpoch >= binding.TargetEpoch {
+	if binding.TargetEpoch != current.Epoch {
 		return 0, fmt.Errorf("%w: invalid binding for current provision", ErrSeatFenceUnavailable)
 	}
 	return binding.ExpectedEpoch, nil
+}
+
+// ReadProvisionedSeatFenceAtCommitInTx reads the exact provision operation
+// binding at an immutable commit, independently of the current seat fence.
+func ReadProvisionedSeatFenceAtCommitInTx(ctx context.Context, tx *sql.Tx, seatID, provisioningID, commitHash string) (SeatFence, error) {
+	binding, err := readSeatFenceProvisionBindingAtCommitInTx(ctx, tx, seatID, provisioningID, commitHash)
+	if err != nil {
+		return SeatFence{}, err
+	}
+	return SeatFence{SeatID: seatID, Epoch: binding.TargetEpoch, MoveID: provisioningID}, nil
+}
+
+func readSeatFenceProvisionBindingAtCommitInTx(ctx context.Context, tx *sql.Tx, seatID, provisioningID, commitHash string) (seatFenceOperation, error) {
+	if !validSeatFenceID(seatID) || !validSeatFenceID(provisioningID) || !seatFenceCommitHash.MatchString(commitHash) {
+		return seatFenceOperation{}, fmt.Errorf("%w: exact provision coordinates and full commit hash required", ErrSeatFenceUnavailable)
+	}
+	// nolint:gosec // G201: the validated hash is safe as a literal; AS OF requires a literal.
+	query := "SELECT `key`, value FROM metadata AS OF '" + commitHash + "' WHERE `key` = ?"
+	value, err := readSeatFenceValueInTx(ctx, tx, query, seatFenceOperationKey(seatFenceKey(seatID), provisioningID))
+	if err == sql.ErrNoRows {
+		return seatFenceOperation{}, fmt.Errorf("%w: no provision binding", ErrSeatFenceUnavailable)
+	}
+	if err != nil {
+		return seatFenceOperation{}, err
+	}
+	var binding seatFenceOperation
+	if err := json.Unmarshal([]byte(value), &binding); err != nil {
+		return seatFenceOperation{}, fmt.Errorf("%w: decode provision binding: %w", ErrSeatFenceUnavailable, err)
+	}
+	canonical, err := json.Marshal(binding)
+	if err != nil || string(canonical) != value || binding.Kind != seatFenceProvision ||
+		binding.ExpectedEpoch < 0 || binding.ExpectedEpoch >= binding.TargetEpoch {
+		return seatFenceOperation{}, fmt.Errorf("%w: invalid provision binding", ErrSeatFenceUnavailable)
+	}
+	return binding, nil
 }
 
 func validSeatFenceID(id string) bool {
