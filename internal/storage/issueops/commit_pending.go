@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -11,6 +12,40 @@ import (
 type SQLQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// DirtySeatPublicationError identifies pending changes that a seat write must not publish.
+type DirtySeatPublicationError struct {
+	Table string
+}
+
+func (e *DirtySeatPublicationError) Error() string {
+	return fmt.Sprintf("seat publication requires a clean Dolt working set: pending changes in %q", e.Table)
+}
+
+// RequireCleanSeatPublicationInTx rejects staged changes anywhere and unstaged
+// changes in any table this transaction will publish. Dolt's dolt_status omits
+// ignored unstaged tables. This is not a lock against direct administrator staging.
+func RequireCleanSeatPublicationInTx(ctx context.Context, tx *sql.Tx, tables ...string) error {
+	rows, err := tx.QueryContext(ctx, "SELECT table_name, staged FROM dolt_status")
+	if err != nil {
+		return fmt.Errorf("query seat publication status: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var table string
+		var staged bool
+		if err := rows.Scan(&table, &staged); err != nil {
+			return fmt.Errorf("scan seat publication status: %w", err)
+		}
+		if staged || slices.Contains(tables, table) {
+			return &DirtySeatPublicationError{Table: table}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read seat publication status: %w", err)
+	}
+	return nil
 }
 
 // HasPendingChanges checks whether there are any committable changes in the

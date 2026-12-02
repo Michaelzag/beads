@@ -61,8 +61,8 @@ func (s *EmbeddedDoltStore) commitTransactionHistory(ctx context.Context, tables
 	if msg == "" || len(tables) == 0 {
 		return nil
 	}
-	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
-		return versioncontrolops.StageAndCommit(ctx, db, tables, msg, commitAuthor)
+	return s.withConn(ctx, true, func(tx *sql.Tx) error {
+		return versioncontrolops.StageAndCommit(ctx, tx, tables, msg, commitAuthor)
 	})
 }
 
