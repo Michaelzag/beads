@@ -258,48 +258,45 @@ func (s *DoltStore) ClaimIssue(ctx context.Context, id string, actor string) err
 	if s.isActiveWisp(ctx, id) {
 		return s.claimWisp(ctx, id, actor)
 	}
-	_, err := s.claimIssue(ctx, id, actor, false)
-	return err
+	return s.claimIssue(ctx, id, actor)
 }
 
 // ClaimAssignedIssue claims an exact ID only when already assigned to the actor.
 // It reports whether the claim changed the issue.
 func (s *DoltStore) ClaimAssignedIssue(ctx context.Context, id string, actor string) (bool, error) {
-	return s.claimIssue(ctx, id, actor, true)
+	var changed bool
+	err := s.withSeatPublicationTx(ctx, func(tx *sql.Tx) (bool, error) {
+		result, err := issueops.ClaimAssignedIssueInTx(ctx, tx, id, actor)
+		if err != nil || !result.Changed {
+			return false, err
+		}
+		if err := s.doltAddAndCommitInTx(ctx, tx, result.PublicationTables, fmt.Sprintf("bd: claim %s", id)); err != nil {
+			return false, err
+		}
+		changed = true
+		return true, nil
+	})
+	return changed && err == nil, err
 }
 
-func (s *DoltStore) claimIssue(ctx context.Context, id string, actor string, assignedOnly bool) (bool, error) {
+func (s *DoltStore) claimIssue(ctx context.Context, id string, actor string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("failed to begin transaction: %w", err)
+		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	claim := issueops.ClaimIssueInTx
-	if assignedOnly {
-		claim = issueops.ClaimAssignedIssueInTx
-	}
-	result, err := claim(ctx, tx, id, actor)
-	if err != nil {
-		return false, err
-	}
-	if assignedOnly && !result.Changed {
-		return false, nil
+	if _, err := issueops.ClaimIssueInTx(ctx, tx, id, actor); err != nil {
+		return err
 	}
 
 	// Stage only the tables modified by the claim (GH#2455).
 	tables := []string{"issues", "events", "metadata"}
-	if assignedOnly {
-		tables = result.PublicationTables
-	}
 	if err := s.doltAddAndCommitInTx(ctx, tx, tables, fmt.Sprintf("bd: claim %s", id)); err != nil {
-		return false, err
+		return err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return false, wrapTransactionError("commit claim issue", err)
-	}
-	return result.Changed, nil
+	return wrapTransactionError("commit claim issue", tx.Commit())
 }
 
 // ReleaseClaim releases the expected claim or returns its existing receipt.
