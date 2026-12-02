@@ -108,7 +108,7 @@ func stageSeatFenceOperationInTx(ctx context.Context, tx *sql.Tx, seatID, operat
 	// The seat key has fixed width, so distinct seat/operation pairs cannot
 	// alias through concatenation. Moves and provisions share the ID namespace:
 	// kind is part of the committed binding, not part of the key.
-	operationKey := fmt.Sprintf("%s%x", seatFenceOperationPrefix, sha256.Sum256([]byte(key+operationID)))
+	operationKey := seatFenceOperationKey(key, operationID)
 	binding, err := json.Marshal(operation)
 	if err != nil {
 		return false, fmt.Errorf("%w: encode %s binding: %w", ErrSeatFenceUnavailable, operation.Kind, err)
@@ -164,19 +164,61 @@ func TouchSeatFenceInTx(ctx context.Context, tx *sql.Tx, seatID string, expected
 // hash, not the working set or a moving ref. Use the same hash for any receipt
 // lookup that must be interpreted with this fence.
 func ReadSeatFenceAtCommitInTx(ctx context.Context, tx *sql.Tx, seatID, commitHash string) (SeatFence, error) {
+	fence, found, err := LookupSeatFenceAtCommitInTx(ctx, tx, seatID, commitHash)
+	if err != nil {
+		return SeatFence{}, err
+	}
+	if !found {
+		return SeatFence{}, fmt.Errorf("%w: no row for seat %q at commit %s", ErrSeatFenceUnavailable, seatID, commitHash)
+	}
+	return fence, nil
+}
+
+// LookupSeatFenceAtCommitInTx reports an absent row separately from a corrupt
+// row or a failed read. Only explicit absence permits an expected epoch of 0.
+func LookupSeatFenceAtCommitInTx(ctx context.Context, tx *sql.Tx, seatID, commitHash string) (SeatFence, bool, error) {
 	if !validSeatFenceID(seatID) || !seatFenceCommitHash.MatchString(commitHash) {
-		return SeatFence{}, fmt.Errorf("%w: an exact seat ID and full commit hash are required", ErrSeatFenceUnavailable)
+		return SeatFence{}, false, fmt.Errorf("%w: an exact seat ID and full commit hash are required", ErrSeatFenceUnavailable)
 	}
 	// nolint:gosec // G201: the validated hash is safe as a literal; AS OF requires a literal.
 	query := "SELECT `key`, value FROM metadata AS OF '" + commitHash + "' WHERE `key` = ?"
 	value, err := readSeatFenceValueInTx(ctx, tx, query, seatFenceKey(seatID))
 	if err == sql.ErrNoRows {
-		return SeatFence{}, fmt.Errorf("%w: no row for seat %q at commit %s", ErrSeatFenceUnavailable, seatID, commitHash)
+		return SeatFence{}, false, nil
 	}
 	if err != nil {
-		return SeatFence{}, err
+		return SeatFence{}, false, err
 	}
-	return decodeSeatFence(value, seatID)
+	fence, err := decodeSeatFence(value, seatID)
+	return fence, err == nil, err
+}
+
+// ReadSeatFenceProvisionReplayEpochAtCommitInTx recovers the original expected
+// epoch for a provision retry. The caller must supply the current fence read
+// at this same commit, and only call when its ID and epoch match the request.
+func ReadSeatFenceProvisionReplayEpochAtCommitInTx(ctx context.Context, tx *sql.Tx, current SeatFence, commitHash string) (int64, error) {
+	if !validSeatFenceID(current.SeatID) || !validSeatFenceID(current.MoveID) || current.Epoch <= 0 || !seatFenceCommitHash.MatchString(commitHash) {
+		return 0, fmt.Errorf("%w: exact provision coordinates and full commit hash required", ErrSeatFenceUnavailable)
+	}
+	// nolint:gosec // G201: the validated hash is safe as a literal; AS OF requires a literal.
+	query := "SELECT `key`, value FROM metadata AS OF '" + commitHash + "' WHERE `key` = ?"
+	value, err := readSeatFenceValueInTx(ctx, tx, query, seatFenceOperationKey(seatFenceKey(current.SeatID), current.MoveID))
+	if err == sql.ErrNoRows {
+		return 0, fmt.Errorf("%w: no binding for current provision", ErrSeatFenceUnavailable)
+	}
+	if err != nil {
+		return 0, err
+	}
+	var binding seatFenceOperation
+	if err := json.Unmarshal([]byte(value), &binding); err != nil {
+		return 0, fmt.Errorf("%w: decode provision binding: %w", ErrSeatFenceUnavailable, err)
+	}
+	canonical, err := json.Marshal(binding)
+	if err != nil || string(canonical) != value || binding.Kind != seatFenceProvision ||
+		binding.TargetEpoch != current.Epoch || binding.ExpectedEpoch < 0 || binding.ExpectedEpoch >= binding.TargetEpoch {
+		return 0, fmt.Errorf("%w: invalid binding for current provision", ErrSeatFenceUnavailable)
+	}
+	return binding.ExpectedEpoch, nil
 }
 
 func validSeatFenceID(id string) bool {
@@ -185,6 +227,10 @@ func validSeatFenceID(id string) bool {
 
 func seatFenceKey(seatID string) string {
 	return fmt.Sprintf("%s%x", seatFencePrefix, sha256.Sum256([]byte(seatID)))
+}
+
+func seatFenceOperationKey(key, operationID string) string {
+	return fmt.Sprintf("%s%x", seatFenceOperationPrefix, sha256.Sum256([]byte(key+operationID)))
 }
 
 // Compare the transaction's working row with its committed row before accepting
