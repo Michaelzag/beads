@@ -110,12 +110,12 @@ type ShowDetailReader interface {
 
 // CloseClaimIntent binds an operation to exactly one expected tracker state.
 type CloseClaimIntent struct {
-	WorkItemID                string `json:"work_item_id"`
-	ExpectedAssignee          string `json:"expected_assignee"`
+	WorkItemID               string `json:"work_item_id"`
+	ExpectedAssignee         string `json:"expected_assignee"`
 	ExpectedAcceptanceDigest string `json:"expected_acceptance_digest"`
-	ExpectedRepoLabelsDigest  string `json:"expected_repo_labels_digest"`
-	OperationID               string `json:"operation_id"`
-	CloseReason               string `json:"close_reason"`
+	ExpectedRepoLabelsDigest string `json:"expected_repo_labels_digest"`
+	OperationID              string `json:"operation_id"`
+	CloseReason              string `json:"close_reason"`
 }
 
 type CloseClaimOutcome string
@@ -152,7 +152,14 @@ const (
 	CloseClaimExecute CloseClaimMode = iota
 	CloseClaimLookup
 	CloseClaimRefuseIfMissing
+	// Assigned close has its own intent validation and receipt namespace.
+	CloseAssignedExecute
+	CloseAssignedLookup
 )
+
+func (mode CloseClaimMode) IsLookup() bool {
+	return mode == CloseClaimLookup || mode == CloseAssignedLookup
+}
 
 // CloseClaimStore is supported by the direct Dolt backends. The gate check
 // receives the issue from the transaction and must not re-enter the store.

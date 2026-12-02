@@ -18,15 +18,19 @@ import (
 	"github.com/steveyegge/beads/internal/validation"
 )
 
-const closeClaimReceiptPrefix = "_close_claim_v1:"
+const (
+	closeClaimReceiptPrefix    = "_close_claim_v1:"
+	closeAssignedReceiptPrefix = "_close_assigned_v1:"
+)
 
 // ErrCloseClaimGateUnsatisfied means the gate was evaluated and did not pass.
 // All other gate-check errors abort without recording a definitive receipt.
 var ErrCloseClaimGateUnsatisfied = errors.New("close-claim gate is unsatisfied")
 
 var (
-	closeClaimDigestPattern    = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-	closeClaimOperationPattern = regexp.MustCompile(`^tracker-close:[0-9a-f]{64}$`)
+	closeClaimDigestPattern       = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	closeClaimOperationPattern    = regexp.MustCompile(`^tracker-close:[0-9a-f]{64}$`)
+	closeAssignedOperationPattern = regexp.MustCompile(`^seat-close:[0-9a-f]{64}$`)
 )
 
 type closeClaimRecord struct {
@@ -44,14 +48,14 @@ type CloseClaimResult struct {
 
 // ValidateCloseClaimIntent checks the shared CLI and storage input contract.
 func ValidateCloseClaimIntent(intent storage.CloseClaimIntent) error {
-	if id := intent.WorkItemID; id == "" || id != strings.TrimSpace(id) || !utf8.ValidString(id) {
-		return fmt.Errorf("close-claim requires an exact issue ID without surrounding whitespace")
+	if err := validateExactCloseID("close-claim", intent.WorkItemID); err != nil {
+		return err
 	}
 	if intent.ExpectedAssignee == "" || !utf8.ValidString(intent.ExpectedAssignee) {
 		return fmt.Errorf("--expected-assignee must be nonempty UTF-8")
 	}
-	if !closeClaimDigestPattern.MatchString(intent.ExpectedAcceptanceDigest) || !closeClaimDigestPattern.MatchString(intent.ExpectedRepoLabelsDigest) {
-		return fmt.Errorf("expected digests must be sha256: followed by 64 lowercase hexadecimal digits")
+	if err := validateCloseDigests(intent); err != nil {
+		return err
 	}
 	if !closeClaimOperationPattern.MatchString(intent.OperationID) {
 		return fmt.Errorf("--operation-id must be tracker-close: followed by 64 lowercase hexadecimal digits")
@@ -64,18 +68,68 @@ func ValidateCloseClaimIntent(intent storage.CloseClaimIntent) error {
 	return nil
 }
 
+// ValidateCloseAssignedIntent accepts a digestless lookup, but never a
+// digestless mutation. The process actor is supplied by the CLI separately.
+func ValidateCloseAssignedIntent(intent storage.CloseClaimIntent, mode storage.CloseClaimMode) error {
+	if err := validateExactCloseID("close-assigned", intent.WorkItemID); err != nil {
+		return err
+	}
+	if !closeAssignedOperationPattern.MatchString(intent.OperationID) {
+		return fmt.Errorf("--operation-id must be seat-close: followed by 64 lowercase hexadecimal digits")
+	}
+	if !utf8.ValidString(intent.CloseReason) || strings.ContainsRune(intent.CloseReason, '\x00') {
+		return fmt.Errorf("--reason must be valid UTF-8 without NUL")
+	}
+	if err := validation.ValidateCloseReason(intent.CloseReason); err != nil {
+		return err
+	}
+	if mode == storage.CloseAssignedLookup && intent.ExpectedAcceptanceDigest == "" && intent.ExpectedRepoLabelsDigest == "" {
+		return nil
+	}
+	return validateCloseDigests(intent)
+}
+
+func validateExactCloseID(command, id string) error {
+	if id == "" || id != strings.TrimSpace(id) || !utf8.ValidString(id) {
+		return fmt.Errorf("%s requires an exact issue ID without surrounding whitespace", command)
+	}
+	return nil
+}
+
+func validateCloseDigests(intent storage.CloseClaimIntent) error {
+	if !closeClaimDigestPattern.MatchString(intent.ExpectedAcceptanceDigest) || !closeClaimDigestPattern.MatchString(intent.ExpectedRepoLabelsDigest) {
+		return fmt.Errorf("expected digests must be sha256: followed by 64 lowercase hexadecimal digits")
+	}
+	return nil
+}
+
 // CloseClaimInTx checks the committed receipt first. If none exists, a write
 // request evaluates and (if eligible) closes the issue in the same transaction
 // as the new receipt. The caller must commit before using a new receipt.
 func CloseClaimInTx(ctx context.Context, tx *sql.Tx, intent storage.CloseClaimIntent, actor string, mode storage.CloseClaimMode, checkGate func(*types.Issue) error) (CloseClaimResult, error) {
-	if err := ValidateCloseClaimIntent(intent); err != nil {
-		return CloseClaimResult{}, err
-	}
-	if actor == "" || !utf8.ValidString(actor) {
-		return CloseClaimResult{}, fmt.Errorf("close-claim requires an actor")
+	assigned := mode == storage.CloseAssignedExecute || mode == storage.CloseAssignedLookup
+	prefix := closeClaimReceiptPrefix
+	digestlessLookup := false
+	if assigned {
+		if strings.TrimSpace(actor) == "" || !utf8.ValidString(actor) || strings.ContainsRune(actor, '\x00') {
+			return CloseClaimResult{}, fmt.Errorf("close-assigned requires a nonblank actor")
+		}
+		intent.ExpectedAssignee = actor
+		if err := ValidateCloseAssignedIntent(intent, mode); err != nil {
+			return CloseClaimResult{}, err
+		}
+		prefix = closeAssignedReceiptPrefix
+		digestlessLookup = mode == storage.CloseAssignedLookup && intent.ExpectedAcceptanceDigest == "" && intent.ExpectedRepoLabelsDigest == ""
+	} else {
+		if err := ValidateCloseClaimIntent(intent); err != nil {
+			return CloseClaimResult{}, err
+		}
+		if actor == "" || !utf8.ValidString(actor) {
+			return CloseClaimResult{}, fmt.Errorf("close-claim requires an actor")
+		}
 	}
 
-	key := closeClaimReceiptPrefix + intent.OperationID
+	key := prefix + intent.OperationID
 	var value string
 	err := tx.QueryRowContext(ctx, "SELECT value FROM metadata AS OF 'HEAD' WHERE `key` = ?", key).Scan(&value)
 	switch {
@@ -84,10 +138,16 @@ func CloseClaimInTx(ctx context.Context, tx *sql.Tx, intent storage.CloseClaimIn
 		if err := json.Unmarshal([]byte(value), &record); err != nil {
 			return CloseClaimResult{}, fmt.Errorf("decode close receipt: %w", err)
 		}
-		if record.CloseClaimIntent != intent || record.Actor != actor {
+		boundIntent := intent
+		if digestlessLookup {
+			boundIntent.ExpectedAcceptanceDigest = record.ExpectedAcceptanceDigest
+			boundIntent.ExpectedRepoLabelsDigest = record.ExpectedRepoLabelsDigest
+		}
+		if record.CloseClaimIntent != boundIntent || record.Actor != actor {
 			return CloseClaimResult{}, fmt.Errorf("operation ID is already bound to a different close")
 		}
-		if record.WriteID == "" || !validCloseClaimReceipt(record.CloseClaimReceipt) {
+		if record.WriteID == "" || !validCloseClaimReceipt(record.CloseClaimReceipt) ||
+			(digestlessLookup && validateCloseDigests(record.CloseClaimIntent) != nil) {
 			return CloseClaimResult{}, fmt.Errorf("invalid committed close receipt")
 		}
 		return CloseClaimResult{Receipt: record.CloseClaimReceipt}, nil
@@ -95,8 +155,8 @@ func CloseClaimInTx(ctx context.Context, tx *sql.Tx, intent storage.CloseClaimIn
 		return CloseClaimResult{}, fmt.Errorf("read committed close receipt: %w", err)
 	}
 	switch mode {
-	case storage.CloseClaimExecute, storage.CloseClaimRefuseIfMissing:
-	case storage.CloseClaimLookup:
+	case storage.CloseClaimExecute, storage.CloseClaimRefuseIfMissing, storage.CloseAssignedExecute:
+	case storage.CloseClaimLookup, storage.CloseAssignedLookup:
 		return CloseClaimResult{Receipt: storage.CloseClaimReceipt{Outcome: storage.CloseClaimMissing, CloseClaimIntent: intent}}, nil
 	default:
 		return CloseClaimResult{}, fmt.Errorf("unrecognized close-claim mode")
@@ -108,16 +168,29 @@ func CloseClaimInTx(ctx context.Context, tx *sql.Tx, intent storage.CloseClaimIn
 	}
 	receipt := storage.CloseClaimReceipt{Outcome: storage.CloseClaimRefused, CloseClaimIntent: intent, Reason: refusal}
 	if refusal == "" {
-		result, err := CloseIssueInTx(ctx, tx, intent.WorkItemID, intent.CloseReason, actor, intent.OperationID)
+		var result *CloseResult
+		var err error
+		if assigned {
+			result, err = closeIssueInTx(ctx, tx, intent.WorkItemID, intent.CloseReason, actor, intent.OperationID, true, actor)
+		} else {
+			result, err = CloseIssueInTx(ctx, tx, intent.WorkItemID, intent.CloseReason, actor, intent.OperationID)
+		}
 		if err != nil {
 			return CloseClaimResult{}, err
 		}
-		if result.IsWisp {
+		switch {
+		case result.IsWisp:
 			return CloseClaimResult{}, fmt.Errorf("issue resolved to an unversioned wisp during close")
+		case result.custodyMismatch:
+			receipt.Reason = storage.CloseClaimCustodyMismatch
+		default:
+			receipt.Outcome = storage.CloseClaimClosed
 		}
-		receipt.Outcome = storage.CloseClaimClosed
-	} else if err := BumpCloseGuardsInTx(ctx, tx, intent.WorkItemID); err != nil {
-		return CloseClaimResult{}, err
+	}
+	if receipt.Outcome == storage.CloseClaimRefused {
+		if err := BumpCloseGuardsInTx(ctx, tx, intent.WorkItemID); err != nil {
+			return CloseClaimResult{}, err
+		}
 	}
 
 	writeID, err := uuid.NewRandom()
@@ -172,7 +245,7 @@ func checkCloseClaimInTx(ctx context.Context, tx *sql.Tx, intent storage.CloseCl
 	if issue.Status == types.StatusClosed {
 		return storage.CloseClaimClosedByOther, nil
 	}
-	if issue.Status != types.StatusInProgress || issue.Assignee != intent.ExpectedAssignee {
+	if issue.Assignee != intent.ExpectedAssignee || (mode != storage.CloseAssignedExecute && issue.Status != types.StatusInProgress) {
 		return storage.CloseClaimCustodyMismatch, nil
 	}
 	if digestCloseClaimText(issue.AcceptanceCriteria) != intent.ExpectedAcceptanceDigest {

@@ -14,7 +14,7 @@ import (
 func (s *DoltStore) CloseClaim(ctx context.Context, intent storage.CloseClaimIntent, actor string, mode storage.CloseClaimMode, checkGate func(*types.Issue) error) (storage.CloseClaimReceipt, error) {
 	var result issueops.CloseClaimResult
 	run := s.withRetryTx
-	if mode == storage.CloseClaimLookup {
+	if mode.IsLookup() {
 		run = s.withReadTx
 	}
 	err := run(ctx, func(tx *sql.Tx) error {
