@@ -258,27 +258,47 @@ func (s *DoltStore) ClaimIssue(ctx context.Context, id string, actor string) err
 	if s.isActiveWisp(ctx, id) {
 		return s.claimWisp(ctx, id, actor)
 	}
+	_, err := s.claimIssue(ctx, id, actor, false)
+	return err
+}
 
+// ClaimAssignedIssue claims an exact ID only when already assigned to the actor.
+// It reports whether the claim changed the issue.
+func (s *DoltStore) ClaimAssignedIssue(ctx context.Context, id string, actor string) (bool, error) {
+	return s.claimIssue(ctx, id, actor, true)
+}
+
+func (s *DoltStore) claimIssue(ctx context.Context, id string, actor string, assignedOnly bool) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("failed to begin transaction: %w", err)
+		return false, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := issueops.ClaimIssueInTx(ctx, tx, id, actor); err != nil {
-		return err
+	claim := issueops.ClaimIssueInTx
+	if assignedOnly {
+		claim = issueops.ClaimAssignedIssueInTx
+	}
+	result, err := claim(ctx, tx, id, actor)
+	if err != nil {
+		return false, err
+	}
+	if assignedOnly && !result.Changed {
+		return false, nil
 	}
 
 	// Dolt versioning for permanent issues.
 	// GH#2455: Stage only the tables we modified, then commit without -A.
-	if err := s.doltAddAndCommitInTx(ctx, tx, []string{"issues", "events", "metadata"}, fmt.Sprintf("bd: claim %s", id)); err != nil {
-		return err
+	if !assignedOnly || !result.IsWisp {
+		if err := s.doltAddAndCommitInTx(ctx, tx, []string{"issues", "events", "metadata"}, fmt.Sprintf("bd: claim %s", id)); err != nil {
+			return false, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return wrapTransactionError("commit claim issue", err)
+		return false, wrapTransactionError("commit claim issue", err)
 	}
-	return nil
+	return result.Changed, nil
 }
 
 // ReleaseClaim releases the expected claim or returns its existing receipt.

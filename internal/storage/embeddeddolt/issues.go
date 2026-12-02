@@ -22,6 +22,21 @@ func (s *EmbeddedDoltStore) ClaimIssue(ctx context.Context, id string, actor str
 	})
 }
 
+// ClaimAssignedIssue claims an exact ID only when already assigned to the actor.
+// It reports whether the claim changed the issue.
+func (s *EmbeddedDoltStore) ClaimAssignedIssue(ctx context.Context, id string, actor string) (bool, error) {
+	var changed bool
+	err := s.withConn(ctx, true, func(tx *sql.Tx) error {
+		result, err := issueops.ClaimAssignedIssueInTx(ctx, tx, id, actor)
+		if err != nil {
+			return err
+		}
+		changed = result.Changed
+		return nil
+	})
+	return changed && err == nil, err
+}
+
 // ReleaseClaim releases the expected claim or returns its existing receipt.
 func (s *EmbeddedDoltStore) ReleaseClaim(ctx context.Context, id, expectedAssignee, operationID, actor string) error {
 	_, err := s.ReleaseClaimWithResult(ctx, id, expectedAssignee, operationID, actor)
