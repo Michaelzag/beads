@@ -11,23 +11,27 @@ import (
 
 // CloseResult holds the result of a CloseIssueInTx call.
 type CloseResult struct {
-	IsWisp bool
+	IsWisp          bool
+	custodyMismatch bool
 }
 
 // CloseIssueInTx closes an issue within a transaction, setting status to closed
 // and recording the close event. Routes to the correct table (issues/wisps)
 // automatically. The caller is responsible for Dolt versioning if needed.
 func CloseIssueInTx(ctx context.Context, tx *sql.Tx, id string, reason, actor, session string) (*CloseResult, error) {
-	return closeIssueInTx(ctx, tx, id, reason, actor, session, true)
+	return closeIssueInTx(ctx, tx, id, reason, actor, session, true, "")
 }
 
 func CloseIssueWithoutEventInTx(ctx context.Context, tx *sql.Tx, id string, reason, actor, session string) (*CloseResult, error) {
-	return closeIssueInTx(ctx, tx, id, reason, actor, session, false)
+	return closeIssueInTx(ctx, tx, id, reason, actor, session, false, "")
 }
 
 //nolint:gosec // G201: table names come from WispTableRouting (hardcoded constants)
-func closeIssueInTx(ctx context.Context, tx *sql.Tx, id string, reason, actor, session string, recordEvent bool) (*CloseResult, error) {
+func closeIssueInTx(ctx context.Context, tx *sql.Tx, id string, reason, actor, session string, recordEvent bool, expectedAssignee string) (*CloseResult, error) {
 	isWisp := IsActiveWispInTx(ctx, tx, id)
+	if expectedAssignee != "" && isWisp {
+		return &CloseResult{IsWisp: true}, nil
+	}
 	issueTable, _, eventTable, _ := WispTableRouting(isWisp)
 
 	// Use the stored spelling for the exact guard key even if SQL collation
@@ -57,10 +61,20 @@ func closeIssueInTx(ctx context.Context, tx *sql.Tx, id string, reason, actor, s
 
 	now := time.Now().UTC()
 
-	result, err := tx.ExecContext(ctx, fmt.Sprintf(`
+	query := fmt.Sprintf(`
 		UPDATE %s SET status = ?, closed_at = ?, updated_at = ?, close_reason = ?, closed_by_session = ?
 		WHERE id = ?
-	`, issueTable), types.StatusClosed, now, now, reason, session, id)
+	`, issueTable)
+	args := []any{types.StatusClosed, now, now, reason, session, id}
+	if expectedAssignee != "" {
+		// The exact assignee must still match at the write, without SQL
+		// collation coercions or a NULL/empty fallback. The guard nonce
+		// below also makes concurrent tracker custody writers contend at
+		// Dolt publication, even if the UPDATE read an earlier snapshot.
+		query += " AND CAST(id AS BINARY) = CAST(? AS BINARY) AND CAST(assignee AS BINARY) = CAST(? AS BINARY) AND CAST(status AS BINARY) <> CAST(? AS BINARY)"
+		args = append(args, id, expectedAssignee, types.StatusClosed)
+	}
+	result, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to close issue: %w", err)
 	}
@@ -68,6 +82,9 @@ func closeIssueInTx(ctx context.Context, tx *sql.Tx, id string, reason, actor, s
 	rows, err := result.RowsAffected()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	if expectedAssignee != "" && rows == 0 {
+		return &CloseResult{custodyMismatch: true}, nil
 	}
 	if rows == 0 {
 		var status string

@@ -790,9 +790,9 @@ var rootCmd = &cobra.Command{
 		cmdName := cmd.Name()
 		isSubcommand := cmd.Parent() != nil && cmd.Parent().Name() != "bd"
 		isHistory := cmdName == "history"
-		isCloseClaim := cmdName == "close-claim"
+		isConditionalClose := isConditionalCloseCommand(cmdName)
 		isAssignedClaim := cmdName == "claim-assigned"
-		isGuardedMutation := isCloseClaim || isAssignedClaim
+		isGuardedMutation := isConditionalClose || isAssignedClaim
 		skipsStoreInit := false
 		if cmd.Parent() != nil {
 			parentName := cmd.Parent().Name()
@@ -943,11 +943,12 @@ var rootCmd = &cobra.Command{
 		}
 
 		receiptOnly := false
-		if isCloseClaim {
+		if isConditionalClose {
 			receiptOnly, _ = cmd.Flags().GetBool("receipt-only")
 		}
 		// Guarded mutations require an already provisioned database; no
 		// unrelated setup may publish before the mutation's own transaction.
+		// Conditional close lookup and replay run no unrelated maintenance.
 		// History must not migrate or update version tracking while reading.
 		if !isGuardedMutation && !isHistory {
 			trackBdVersion()
@@ -1111,9 +1112,9 @@ var rootCmd = &cobra.Command{
 			FatalError("failed to open database: %v", err)
 		}
 
-		// History and assigned claim must not flush another command's batch on a signal.
+		// Read-only history and assigned seat commands must never flush another command's batch.
 		storeMutex.Lock()
-		storeActive = !isHistory && !isAssignedClaim
+		storeActive = !isHistory && !isAssignedClaim && cmdName != "close-assigned"
 		storeMutex.Unlock()
 
 		// Auto-import from issues.jsonl when embedded database is empty (GH#2994).
@@ -1131,7 +1132,7 @@ var rootCmd = &cobra.Command{
 		// Skip for read-only commands since they can't corrupt data.
 		// Skip for --global: the global database uses a sentinel project ID
 		// that won't match any project's metadata.json.
-		if !isCloseClaim && !useReadOnly && !globalFlag && os.Getenv("BEADS_SKIP_IDENTITY_CHECK") != "1" {
+		if !isConditionalClose && !useReadOnly && !globalFlag && os.Getenv("BEADS_SKIP_IDENTITY_CHECK") != "1" {
 			validateWorkspaceIdentity(rootCtx, beadsDir)
 		}
 
@@ -1183,7 +1184,7 @@ var rootCmd = &cobra.Command{
 				_ = uowProvider.Close(rootCtx)
 				uowProvider = nil
 			}
-		} else if cmd.Name() != "claim-assigned" && cmd.Name() != "close-claim" && cmd.Name() != "history" && !commandCreateCommitUncertain {
+		} else if !isConditionalCloseCommand(cmd.Name()) && cmd.Name() != "claim-assigned" && cmd.Name() != "history" && !commandCreateCommitUncertain {
 			maintenanceError := func(message string, err error) {
 				if commandCreatePublished {
 					WarnError("%s: %v", message, err)
