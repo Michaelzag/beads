@@ -27,6 +27,11 @@ const (
 // All other gate-check errors abort without recording a definitive receipt.
 var ErrCloseClaimGateUnsatisfied = errors.New("close-claim gate is unsatisfied")
 
+// ErrCloseAssignedUnavailable means the branch already holds a staged change,
+// or an unstaged change in a table an assigned close stages, that the close
+// commit could publish.
+var ErrCloseAssignedUnavailable = errors.New("close-assigned is unavailable: the tracker has staged changes or uncommitted issue, event or metadata changes")
+
 var (
 	closeClaimDigestPattern       = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	closeClaimOperationPattern    = regexp.MustCompile(`^tracker-close:[0-9a-f]{64}$`)
@@ -161,6 +166,11 @@ func CloseClaimInTx(ctx context.Context, tx *sql.Tx, intent storage.CloseClaimIn
 	default:
 		return CloseClaimResult{}, fmt.Errorf("unrecognized close-claim mode")
 	}
+	if mode == storage.CloseAssignedExecute {
+		if err := requireCleanCloseAssignedWorkingSetInTx(ctx, tx); err != nil {
+			return CloseClaimResult{}, err
+		}
+	}
 
 	refusal, err := checkCloseClaimInTx(ctx, tx, intent, mode, checkGate)
 	if err != nil {
@@ -187,7 +197,9 @@ func CloseClaimInTx(ctx context.Context, tx *sql.Tx, intent storage.CloseClaimIn
 			receipt.Outcome = storage.CloseClaimClosed
 		}
 	}
-	if receipt.Outcome == storage.CloseClaimRefused {
+	// An assigned close refusal records only its own receipt: rotating the
+	// guard would let any actor invalidate the holder's guarded writes.
+	if receipt.Outcome == storage.CloseClaimRefused && !assigned {
 		if err := BumpCloseGuardsInTx(ctx, tx, intent.WorkItemID); err != nil {
 			return CloseClaimResult{}, err
 		}
@@ -205,6 +217,28 @@ func CloseClaimInTx(ctx context.Context, tx *sql.Tx, intent storage.CloseClaimIn
 		return CloseClaimResult{}, fmt.Errorf("insert close receipt: %w", err)
 	}
 	return CloseClaimResult{Receipt: receipt, Recorded: true}, nil
+}
+
+// requireCleanCloseAssignedWorkingSetInTx runs before an assigned close
+// writes anything, so the transaction's dolt_status still shows only changes
+// that other writers left in the branch working set. DOLT_COMMIT publishes
+// every staged table, and the close adapters DOLT_ADD whole issues, events and
+// metadata tables, so any staged change or an unstaged change in those tables
+// would be published. Other unstaged tables (such as the config row bd init
+// leaves uncommitted) are never staged by the close and stay as they are. It
+// never resets or stashes. It does not isolate a writer that stages after
+// this check.
+func requireCleanCloseAssignedWorkingSetInTx(ctx context.Context, tx *sql.Tx) error {
+	var dirty int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM dolt_status s
+		WHERE s.staged = TRUE OR s.table_name IN ('issues', 'events', 'metadata')`).Scan(&dirty); err != nil {
+		return fmt.Errorf("check close-assigned working set: %w", err)
+	}
+	if dirty != 0 {
+		return ErrCloseAssignedUnavailable
+	}
+	return nil
 }
 
 func validCloseClaimReceipt(receipt storage.CloseClaimReceipt) bool {

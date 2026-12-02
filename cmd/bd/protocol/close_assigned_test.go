@@ -2,13 +2,18 @@ package protocol
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/steveyegge/beads/internal/configfile"
+	"github.com/steveyegge/beads/internal/storage/doltutil"
 )
 
 func TestProtocol_CloseAssignedReceipt(t *testing.T) {
@@ -17,6 +22,65 @@ func TestProtocol_CloseAssignedReceipt(t *testing.T) {
 		t.Fatalf("refusing to initialize a test database on port %d", testDoltPort)
 	}
 	w := newWorkspace(t, "--server", "--external", "--server-host", "127.0.0.1", "--server-port", strconv.Itoa(testDoltPort))
+	cfg, err := configfile.Load(filepath.Join(w.dir, ".beads"))
+	if err != nil || cfg == nil || !cfg.IsDoltServerMode() || cfg.DoltDatabase == "" {
+		t.Fatalf("cannot identify disposable workspace database: %v", err)
+	}
+	if testDoltPort <= 0 {
+		t.Fatalf("refusing direct witness reads on port %d", testDoltPort)
+	}
+	dsn := doltutil.ServerDSN{Host: "127.0.0.1", Port: testDoltPort, User: "root", Database: cfg.DoltDatabase}
+	db, err := sql.Open("mysql", dsn.String())
+	if err != nil {
+		t.Fatalf("open Dolt witness client: %v", err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	doltHead := func() string {
+		t.Helper()
+		var hash string
+		if err := db.QueryRowContext(ctx, "SELECT commit_hash FROM dolt_log LIMIT 1").Scan(&hash); err != nil || hash == "" {
+			t.Fatalf("read Dolt HEAD: %q (%v)", hash, err)
+		}
+		return hash
+	}
+	// bd init writes issue_prefix without committing config (DoltStore.Commit
+	// skips config). That unstaged row is outside an assigned close's
+	// publication footprint: closes must neither need it committed nor publish
+	// it. The witness only reads; nothing here commits config.
+	type configWitness struct {
+		working          string
+		headRows         int
+		unstaged, staged int
+	}
+	readConfig := func() configWitness {
+		t.Helper()
+		var c configWitness
+		for _, q := range []struct {
+			query string
+			dest  any
+		}{
+			{"SELECT value FROM config WHERE `key` = 'issue_prefix'", &c.working},
+			{"SELECT COUNT(*) FROM config AS OF 'HEAD' WHERE `key` = 'issue_prefix'", &c.headRows},
+			{"SELECT COUNT(*) FROM dolt_status WHERE table_name = 'config' AND NOT staged", &c.unstaged},
+			{"SELECT COUNT(*) FROM dolt_status WHERE table_name = 'config' AND staged", &c.staged},
+		} {
+			if err := db.QueryRowContext(ctx, q.query).Scan(q.dest); err != nil {
+				t.Fatalf("%s: %v", q.query, err)
+			}
+		}
+		return c
+	}
+	initConfig := readConfig()
+	if initConfig.working == "" || initConfig.headRows != 0 || initConfig.unstaged != 1 || initConfig.staged != 0 {
+		t.Fatalf("bd init witness: want issue_prefix only in unstaged WORKING config, got %+v", initConfig)
+	}
+	assertConfigWitness := func(stage string) {
+		t.Helper()
+		if got := readConfig(); got != initConfig {
+			t.Fatalf("%s changed the bd init config witness: %+v -> %+v", stage, initConfig, got)
+		}
+	}
 	const (
 		holder     = "operator-cafe"
 		acceptance = "Confirm the recorded acceptance."
@@ -87,8 +151,9 @@ func TestProtocol_CloseAssignedReceipt(t *testing.T) {
 	}
 	assertReceipt(holder, id, operation(1), "missing", "", "--receipt-only", "--readonly")
 	refused := assertReceipt(holder, id, operation(1), "refused", "custody_mismatch", digests...)
+	assertConfigWitness("assigned close refusal")
 	after := w.showJSON(id)
-	for _, field := range []string{"status", "assignee", "close_reason", "updated_at"} {
+	for _, field := range []string{"status", "assignee", "close_reason", "updated_at", "guard_token"} {
 		if after[field] != before[field] {
 			t.Fatalf("refusal changed %s from %v to %v", field, before[field], after[field])
 		}
@@ -98,9 +163,16 @@ func TestProtocol_CloseAssignedReceipt(t *testing.T) {
 		t.Fatalf("refusal was not terminal: %v != %v", replay, refused)
 	}
 	assertReceipt(holder, id, operation(1), "refused", "custody_mismatch", "--receipt-only")
+	held := w.showJSON(id)
+	token := guardOf(t, held)
 	assertReceipt("different-holder", id, operation(2), "refused", "custody_mismatch", digests...)
 	assertReceipt(strings.ToUpper(holder), id, operation(3), "refused", "custody_mismatch", digests...)
 	assertReceipt(holder, strings.ToUpper(id), operation(4), "refused", "not_found", digests...)
+	if got := w.showJSON(id); got["guard_token"] != held["guard_token"] || got["updated_at"] != held["updated_at"] {
+		t.Fatalf("refused assigned closes changed guard_token or updated_at: %v -> %v", held, got)
+	}
+	w.run("update", id, "--notes=Guarded write after refused closes.", "--if-status", "open", "--if-guard", token)
+	assertReceipt("different-holder", id, operation(2), "refused", "custody_mismatch", digests...)
 
 	for _, invalid := range []struct {
 		actor, op, reason string
@@ -133,7 +205,13 @@ func TestProtocol_CloseAssignedReceipt(t *testing.T) {
 	w.run("dep", "add", dependent, id)
 	for n, item := range []string{id, claimed} {
 		op := operation(5 + n)
+		assertConfigWitness("fixture setup before the seat close")
+		headBefore := doltHead()
 		assertReceipt(holder, item, op, "closed", "", digests...)
+		if doltHead() == headBefore {
+			t.Fatalf("seat close of %s did not commit", item)
+		}
+		assertConfigWitness("ordinary seat close")
 		got := w.showJSON(item)
 		if got["status"] != "closed" || got["assignee"] != holder || got["close_reason"] != reason {
 			t.Fatalf("close did not preserve exact reason or assignee: %v", got)
