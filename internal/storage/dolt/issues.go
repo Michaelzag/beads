@@ -287,12 +287,13 @@ func (s *DoltStore) claimIssue(ctx context.Context, id string, actor string, ass
 		return false, nil
 	}
 
-	// Dolt versioning for permanent issues.
-	// GH#2455: Stage only the tables we modified, then commit without -A.
-	if !assignedOnly || !result.IsWisp {
-		if err := s.doltAddAndCommitInTx(ctx, tx, []string{"issues", "events", "metadata"}, fmt.Sprintf("bd: claim %s", id)); err != nil {
-			return false, err
-		}
+	// Stage only the tables modified by the claim (GH#2455).
+	tables := []string{"issues", "events", "metadata"}
+	if assignedOnly {
+		tables = result.PublicationTables
+	}
+	if err := s.doltAddAndCommitInTx(ctx, tx, tables, fmt.Sprintf("bd: claim %s", id)); err != nil {
+		return false, err
 	}
 
 	if err := tx.Commit(); err != nil {

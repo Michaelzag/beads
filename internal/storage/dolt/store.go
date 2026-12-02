@@ -1683,17 +1683,16 @@ func (s *DoltStore) Commit(ctx context.Context, message string) (retErr error) {
 	)
 	defer func() { endSpan(span, retErr) }()
 
-	// Pin a single connection so all operations run on the same Dolt session.
-	conn, err := s.db.Conn(ctx)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("failed to acquire connection: %w", err)
+		return fmt.Errorf("failed to begin commit transaction: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = tx.Rollback() }()
 
 	// GH#2455: Stage all dirty tables EXCEPT config. Query dolt_status for
 	// dirty tables and stage each one individually, skipping config to avoid
 	// sweeping up stale issue_prefix changes from concurrent operations.
-	rows, err := conn.QueryContext(ctx, "SELECT table_name FROM dolt_status")
+	rows, err := tx.QueryContext(ctx, "SELECT table_name FROM dolt_status")
 	if err != nil {
 		// If dolt_status fails, fall back to nothing (rare edge case).
 		return fmt.Errorf("failed to query dolt_status: %w", err)
@@ -1719,7 +1718,7 @@ func (s *DoltStore) Commit(ctx context.Context, message string) (retErr error) {
 	}
 
 	for _, table := range tables {
-		if _, err := conn.ExecContext(ctx, "CALL DOLT_ADD(?)", table); err != nil {
+		if _, err := tx.ExecContext(ctx, "CALL DOLT_ADD(?)", table); err != nil {
 			// Best effort: some tables may be dolt_ignore'd (e.g., wisps).
 			// DOLT_ADD fails for ignored tables; skip silently.
 			continue
@@ -1728,13 +1727,16 @@ func (s *DoltStore) Commit(ctx context.Context, message string) (retErr error) {
 
 	// NOTE: In SQL procedure mode, Dolt defaults author to the authenticated SQL user
 	// (e.g. root@localhost). Always pass an explicit author for deterministic history.
-	if _, err := conn.ExecContext(ctx, "CALL DOLT_COMMIT('-m', ?, '--author', ?)", message, s.commitAuthorString()); err != nil {
+	if _, err := tx.ExecContext(ctx, "CALL DOLT_COMMIT('-m', ?, '--author', ?)", message, s.commitAuthorString()); err != nil {
 		if isDoltNothingToCommit(err) {
 			return nil
 		}
 		return fmt.Errorf("failed to commit: %w", err)
 	}
 
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit: %w", err)
+	}
 	return nil
 }
 
@@ -1758,23 +1760,20 @@ func (s *DoltStore) CommitWithConfig(ctx context.Context, message string) error 
 	return nil
 }
 
-// doltAddAndCommit stages the specified tables and commits on a pinned
-// connection. This prevents DOLT_COMMIT('-Am') from sweeping up stale
-// working set changes from concurrent operations (GH#2455).
+// doltAddAndCommit stages the specified tables and publishes them in one SQL
+// transaction. This avoids sweeping up unstaged changes to other tables
+// (GH#2455) or leaving staged changes behind if publication fails.
 func (s *DoltStore) doltAddAndCommit(ctx context.Context, tables []string, commitMsg string) error {
-	conn, err := s.db.Conn(ctx)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("failed to acquire connection: %w", err)
+		return fmt.Errorf("failed to begin commit transaction: %w", err)
 	}
-	defer conn.Close()
+	defer func() { _ = tx.Rollback() }()
 
-	for _, table := range tables {
-		if _, err := conn.ExecContext(ctx, "CALL DOLT_ADD(?)", table); err != nil {
-			return fmt.Errorf("dolt add %s: %w", table, err)
-		}
+	if err := s.doltAddAndCommitInTx(ctx, tx, tables, commitMsg); err != nil {
+		return err
 	}
-	if _, err := conn.ExecContext(ctx, "CALL DOLT_COMMIT('-m', ?, '--author', ?)",
-		commitMsg, s.commitAuthorString()); err != nil && !isDoltNothingToCommit(err) {
+	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("dolt commit: %w", err)
 	}
 	return nil

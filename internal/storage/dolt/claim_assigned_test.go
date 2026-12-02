@@ -9,6 +9,7 @@ import (
 	"github.com/steveyegge/beads/internal/storage"
 	"github.com/steveyegge/beads/internal/storage/issueops"
 	"github.com/steveyegge/beads/internal/types"
+	"github.com/stretchr/testify/require"
 )
 
 func TestClaimAssignedIssue(t *testing.T) {
@@ -126,6 +127,128 @@ func TestClaimAssignedIssue(t *testing.T) {
 	if got := get(t); got.Status != types.StatusInProgress || got.Assignee != actor ||
 		got.StartedAt == nil || !got.StartedAt.Equal(*claimed.StartedAt) {
 		t.Fatalf("legacy claim did not set assignee and status while preserving start time: %+v", got)
+	}
+}
+
+func TestClaimAssignedIssuePublicationFootprint(t *testing.T) {
+	for _, tc := range []struct {
+		name, table, edit, working string
+		staged                     bool
+	}{
+		{
+			name: "unrelated issues row already staged", table: "issues", staged: true,
+			edit: "UPDATE issues SET title = 'pending' WHERE id = ?", working: "pending",
+		},
+		{
+			name: "unrelated issues row working only", table: "issues",
+			edit: "UPDATE issues SET title = 'pending' WHERE id = ?", working: "pending",
+		},
+		{
+			name: "unrelated table already staged", table: "labels", staged: true,
+			edit: "INSERT INTO labels (issue_id, label) VALUES (?, 'pending')", working: "original",
+		},
+		{
+			name: "unrelated table working only", table: "labels",
+			edit: "INSERT INTO labels (issue_id, label) VALUES (?, 'pending')", working: "original",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, cleanup := setupTestStore(t)
+			defer cleanup()
+			ctx, cancel := testContext(t)
+			defer cancel()
+
+			const targetID, otherID, replayID, seat = "test-target", "test-unrelated", "test-replay", "seat-A"
+			for _, id := range []string{targetID, otherID, replayID} {
+				require.NoError(t, store.CreateIssue(ctx, &types.Issue{
+					ID: id, Title: "original", Assignee: seat, Status: types.StatusOpen, IssueType: types.TypeTask,
+				}, "operator"))
+			}
+			changed, err := store.ClaimAssignedIssue(ctx, replayID, seat)
+			require.NoError(t, err)
+			require.True(t, changed, "clean claim must publish")
+			headBefore, err := store.GetCurrentCommit(ctx)
+			require.NoError(t, err)
+			before, err := store.GetIssue(ctx, targetID)
+			require.NoError(t, err)
+
+			_, err = store.db.ExecContext(ctx, tc.edit, otherID)
+			require.NoError(t, err)
+			if tc.staged {
+				_, err = store.db.ExecContext(ctx, "CALL DOLT_ADD(?)", tc.table)
+				require.NoError(t, err)
+			}
+
+			changed, err = store.ClaimAssignedIssue(ctx, targetID, seat)
+			wantRefusal := tc.staged || tc.table == "issues"
+			if wantRefusal {
+				require.False(t, changed)
+				var dirty *issueops.DirtySeatPublicationError
+				require.ErrorAs(t, err, &dirty)
+				require.Equal(t, tc.table, dirty.Table)
+			} else {
+				require.NoError(t, err)
+				require.True(t, changed, "unstaged edits outside the publication tables must not block the claim")
+			}
+			headAfterClaim, err := store.GetCurrentCommit(ctx)
+			require.NoError(t, err)
+			if wantRefusal {
+				require.Equal(t, headBefore, headAfterClaim)
+			} else {
+				require.NotEqual(t, headBefore, headAfterClaim)
+			}
+
+			changed, err = store.ClaimAssignedIssue(ctx, replayID, seat)
+			require.NoError(t, err)
+			require.False(t, changed, "dirty-root replay must not publish")
+
+			headAfter, err := store.GetCurrentCommit(ctx)
+			require.NoError(t, err)
+			require.Equal(t, headAfterClaim, headAfter)
+			var title string
+			require.NoError(t, store.db.QueryRowContext(ctx,
+				"SELECT title FROM issues AS OF 'HEAD' WHERE id = ?", otherID).Scan(&title))
+			require.Equal(t, "original", title, "unrelated HEAD title")
+			require.NoError(t, store.db.QueryRowContext(ctx,
+				"SELECT title FROM issues WHERE id = ?", otherID).Scan(&title))
+			require.Equal(t, tc.working, title, "unrelated WORKING title")
+			if tc.table == "labels" {
+				var count int
+				require.NoError(t, store.db.QueryRowContext(ctx,
+					"SELECT COUNT(*) FROM labels AS OF 'HEAD' WHERE issue_id = ? AND label = 'pending'", otherID).Scan(&count))
+				require.Zero(t, count)
+				require.NoError(t, store.db.QueryRowContext(ctx,
+					"SELECT COUNT(*) FROM labels WHERE issue_id = ? AND label = 'pending'", otherID).Scan(&count))
+				require.Equal(t, 1, count, "unrelated WORKING label")
+			}
+			var staged, working int
+			require.NoError(t, store.db.QueryRowContext(ctx, `
+				SELECT COUNT(CASE WHEN staged THEN 1 END), COUNT(CASE WHEN NOT staged THEN 1 END)
+				FROM dolt_status WHERE table_name = ?`, tc.table).Scan(&staged, &working))
+			if tc.staged {
+				require.Equal(t, 1, staged)
+				require.Zero(t, working)
+			} else {
+				require.Zero(t, staged)
+				require.Equal(t, 1, working)
+			}
+
+			after, err := store.GetIssue(ctx, targetID)
+			require.NoError(t, err)
+			if wantRefusal {
+				require.Equal(t, before, after, "target issue mutated")
+			} else {
+				require.Equal(t, types.StatusInProgress, after.Status)
+			}
+			var events int
+			require.NoError(t, store.db.QueryRowContext(ctx,
+				"SELECT COUNT(*) FROM events WHERE issue_id = ? AND event_type = 'claimed'", targetID).Scan(&events))
+			if wantRefusal {
+				require.Zero(t, events, "refusal left a WORKING claim event")
+			} else {
+				require.Equal(t, 1, events)
+			}
+		})
 	}
 }
 
