@@ -1,12 +1,14 @@
 package dolt
 
 import (
+	"context"
 	"errors"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/go-sql-driver/mysql"
 	"github.com/steveyegge/beads/internal/storage"
+	"github.com/steveyegge/beads/internal/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,11 +32,16 @@ func TestRunCreateInTransactionReportsOutcomeWithoutReplay(t *testing.T) {
 				mock.ExpectCommit().WillReturnError(deadlock)
 				mock.ExpectBegin()
 				mock.ExpectCommit()
+				mock.ExpectBegin()
 				mock.ExpectExec(`CALL DOLT_ADD\(\?\)`).WithArgs("issues").WillReturnResult(sqlmock.NewResult(0, 0))
 				mock.ExpectExec(`CALL DOLT_COMMIT`).WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectCommit()
 			case "history failure":
 				mock.ExpectCommit()
-				mock.ExpectExec(`CALL DOLT_ADD\(\?\)`).WithArgs("issues").WillReturnError(deadlock)
+				mock.ExpectBegin()
+				mock.ExpectExec(`CALL DOLT_ADD\(\?\)`).WithArgs("issues").WillReturnResult(sqlmock.NewResult(0, 0))
+				mock.ExpectExec(`CALL DOLT_COMMIT`).WillReturnError(deadlock)
+				mock.ExpectRollback()
 			}
 			calls := 0
 			outcome, err := store.RunCreateInTransaction(t.Context(), func(tx storage.Transaction) (string, error) {
@@ -67,6 +74,52 @@ func TestRunCreateInTransactionReportsOutcomeWithoutReplay(t *testing.T) {
 				require.NoError(t, outcome.CommitUncertain)
 				require.ErrorIs(t, outcome.HistoryWarning, deadlock)
 			}
+		})
+	}
+}
+
+func TestManagedPublicationFailureLeavesChangesUnstaged(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		publish func(*DoltStore, context.Context, string) error
+	}{
+		{"Commit", (*DoltStore).Commit},
+		{"doltAddAndCommit", func(store *DoltStore, ctx context.Context, message string) error {
+			return store.doltAddAndCommit(ctx, []string{"issues"}, message)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, cleanup := setupTestStore(t)
+			defer cleanup()
+			ctx, cancel := testContext(t)
+			defer cancel()
+
+			const id = "test-publication-rollback"
+			require.NoError(t, store.CreateIssue(ctx, &types.Issue{
+				ID: id, Title: "original", Status: types.StatusOpen, IssueType: types.TypeTask,
+			}, "operator"))
+			headBefore, err := store.GetCurrentCommit(ctx)
+			require.NoError(t, err)
+			_, err = store.db.ExecContext(ctx, "UPDATE issues SET title = 'pending' WHERE id = ?", id)
+			require.NoError(t, err)
+
+			// The author is only validated by DOLT_COMMIT, after DOLT_ADD.
+			store.committerEmail = ")"
+			require.ErrorContains(t, tc.publish(store, ctx, "test: reject publication"), "Author not formatted correctly")
+
+			headAfter, err := store.GetCurrentCommit(ctx)
+			require.NoError(t, err)
+			require.Equal(t, headBefore, headAfter)
+			var title string
+			require.NoError(t, store.db.QueryRowContext(ctx,
+				"SELECT title FROM issues WHERE id = ?", id).Scan(&title))
+			require.Equal(t, "pending", title, "rollback must preserve the original working edit")
+			var staged, working int
+			require.NoError(t, store.db.QueryRowContext(ctx, `
+				SELECT COUNT(CASE WHEN staged THEN 1 END), COUNT(CASE WHEN NOT staged THEN 1 END)
+				FROM dolt_status WHERE table_name = 'issues'`).Scan(&staged, &working))
+			require.Zero(t, staged, "failure must not leave the table staged")
+			require.Equal(t, 1, working)
 		})
 	}
 }

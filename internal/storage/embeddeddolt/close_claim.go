@@ -35,7 +35,7 @@ func OpenForCloseClaim(beadsDir, database, branch string) (*EmbeddedDoltStore, e
 // CloseClaim closes the expected claim or returns its committed receipt.
 func (s *EmbeddedDoltStore) CloseClaim(ctx context.Context, intent storage.CloseClaimIntent, actor string, mode storage.CloseClaimMode, checkGate func(*types.Issue) error) (storage.CloseClaimReceipt, error) {
 	var result issueops.CloseClaimResult
-	err := s.withConn(ctx, mode != storage.CloseClaimLookup, func(tx *sql.Tx) error {
+	err := s.withConn(ctx, !mode.IsLookup(), func(tx *sql.Tx) error {
 		var err error
 		result, err = issueops.CloseClaimInTx(ctx, tx, intent, actor, mode, checkGate)
 		if err != nil || !result.Recorded {

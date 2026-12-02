@@ -42,33 +42,7 @@ var closeClaimCmd = &cobra.Command{
 			return fmt.Errorf("configured store does not support close-claim")
 		}
 
-		// The helper sees the in-transaction issue. Workflow discovery
-		// must not update await_id on a separate connection.
-		receipt, err := closer.CloseClaim(rootCtx, closeClaimIntentFromFlags(cmd, args[0]), actor, mode, func(issue *types.Issue) error {
-			if !isMachineCheckableGate(issue) {
-				return nil
-			}
-			var resolved bool
-			var reason string
-			var err error
-			switch {
-			case strings.HasPrefix(issue.AwaitType, "gh:run"):
-				resolved, _, reason, err = checkGHRunWithErrors(issue, false, true)
-			case strings.HasPrefix(issue.AwaitType, "gh:pr"):
-				resolved, _, reason, err = checkGHPRWithErrors(issue, true)
-			case issue.AwaitType == "timer":
-				resolved, _, reason, err = checkTimer(issue, time.Now())
-			case issue.AwaitType == "bead":
-				return fmt.Errorf("cross-rig bead gate %q cannot be checked", issue.AwaitID)
-			}
-			if err != nil {
-				return fmt.Errorf("could not evaluate gate condition: %w", err)
-			}
-			if !resolved {
-				return fmt.Errorf("%w: gate condition not satisfied: %s (use --force to override)", issueops.ErrCloseClaimGateUnsatisfied, reason)
-			}
-			return nil
-		})
+		receipt, err := closer.CloseClaim(rootCtx, closeClaimIntentFromFlags(cmd, args[0]), actor, mode, checkConditionalCloseGate)
 		if err != nil {
 			return fmt.Errorf("closing claim on %s: %w", args[0], err)
 		}
@@ -79,32 +53,72 @@ var closeClaimCmd = &cobra.Command{
 		// The store already committed any new receipt. Finish root cleanup
 		// before emitting an outcome, including a refusal or missing lookup.
 		cmd.Root().PersistentPostRun(cmd, args)
-		if jsonOutput {
-			outputJSONRaw(closeClaimReceipt)
-			return nil
-		}
-		if closeClaimReceipt.Reason != "" {
-			_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s (%s)\n", closeClaimReceipt.WorkItemID, closeClaimReceipt.Outcome, closeClaimReceipt.Reason)
-			return err
-		}
-		_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", closeClaimReceipt.WorkItemID, closeClaimReceipt.Outcome)
-		return err
+		return outputConditionalCloseReceipt(cmd, closeClaimReceipt)
 	},
 }
 
+func isConditionalCloseCommand(name string) bool {
+	return name == "close-claim" || name == "close-assigned"
+}
+
+// Check the in-transaction issue without allowing workflow discovery to update
+// await_id on a separate connection.
+func checkConditionalCloseGate(issue *types.Issue) error {
+	if !isMachineCheckableGate(issue) {
+		return nil
+	}
+	var resolved bool
+	var reason string
+	var err error
+	switch {
+	case strings.HasPrefix(issue.AwaitType, "gh:run"):
+		resolved, _, reason, err = checkGHRunWithErrors(issue, false, true)
+	case strings.HasPrefix(issue.AwaitType, "gh:pr"):
+		resolved, _, reason, err = checkGHPRWithErrors(issue, true)
+	case issue.AwaitType == "timer":
+		resolved, _, reason, err = checkTimer(issue, time.Now())
+	case issue.AwaitType == "bead":
+		return fmt.Errorf("cross-rig bead gate %q cannot be checked", issue.AwaitID)
+	}
+	if err != nil {
+		return fmt.Errorf("could not evaluate gate condition: %w", err)
+	}
+	if !resolved {
+		return fmt.Errorf("%w: gate condition not satisfied: %s (use --force to override)", issueops.ErrCloseClaimGateUnsatisfied, reason)
+	}
+	return nil
+}
+
+func outputConditionalCloseReceipt(cmd *cobra.Command, receipt storage.CloseClaimReceipt) error {
+	if jsonOutput {
+		outputJSONRaw(receipt)
+		return nil
+	}
+	if receipt.Reason != "" {
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s (%s)\n", receipt.WorkItemID, receipt.Outcome, receipt.Reason)
+		return err
+	}
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s\n", receipt.WorkItemID, receipt.Outcome)
+	return err
+}
+
 func closeClaimIntentFromFlags(cmd *cobra.Command, id string) storage.CloseClaimIntent {
-	assignee, _ := cmd.Flags().GetString("expected-assignee")
+	intent := conditionalCloseIntentFromFlags(cmd, id)
+	intent.ExpectedAssignee, _ = cmd.Flags().GetString("expected-assignee")
+	return intent
+}
+
+func conditionalCloseIntentFromFlags(cmd *cobra.Command, id string) storage.CloseClaimIntent {
 	acceptance, _ := cmd.Flags().GetString("expected-acceptance-digest")
 	repoLabels, _ := cmd.Flags().GetString("expected-repo-labels-digest")
 	operationID, _ := cmd.Flags().GetString("operation-id")
 	reason, _ := cmd.Flags().GetString("reason")
 	return storage.CloseClaimIntent{
-		WorkItemID:                id,
-		ExpectedAssignee:          assignee,
+		WorkItemID:               id,
 		ExpectedAcceptanceDigest: acceptance,
-		ExpectedRepoLabelsDigest:  repoLabels,
-		OperationID:               operationID,
-		CloseReason:               reason,
+		ExpectedRepoLabelsDigest: repoLabels,
+		OperationID:              operationID,
+		CloseReason:              reason,
 	}
 }
 
