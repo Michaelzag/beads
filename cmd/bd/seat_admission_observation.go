@@ -19,8 +19,8 @@ type seatMissObservation struct {
 }
 
 // Match the durable admission shape, not the tracker intent wire. In
-// particular, claims carry an explicit null audit and neither operation
-// includes the tracker assignee.
+// particular, claims carry an explicit null audit, and both operations
+// include the durable assignee_slug.
 type seatMissAdmission struct {
 	ProjectKey       string                      `json:"project_key"`
 	SeatID           string                      `json:"seat_id"`
@@ -35,6 +35,7 @@ type seatMissAdmission struct {
 	WorkItemID       string                      `json:"work_item_id"`
 	BodySHA256       string                      `json:"body_sha256"`
 	DeliveryAudit    *issueops.SeatDeliveryAudit `json:"delivery_audit"`
+	Assignee         string                      `json:"assignee_slug"`
 }
 
 type seatMissFence struct {
@@ -66,7 +67,7 @@ func sealSeatAdmissionMiss(intent issueops.SeatOperationIntent, result issueops.
 			TrackerNamespace: intent.TrackerNamespace, DeviceID: intent.DeviceID, Epoch: intent.Epoch,
 			RuntimeBindingID: intent.RuntimeBindingID, SessionID: intent.SessionID, Generation: intent.Generation,
 			Operation: intent.Operation, WorkItemID: intent.WorkItemID, BodySHA256: intent.BodySHA256,
-			DeliveryAudit: audit,
+			DeliveryAudit: audit, Assignee: intent.Assignee,
 		},
 		Disposition: "exact_receipt_absent",
 		// ReadSeatAdmission checked this namespace and read the observed

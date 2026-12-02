@@ -23,6 +23,11 @@ func TestSeatAdmissionCommittedClaim(t *testing.T) {
 		ID: intent.WorkItemID, Title: "Assigned test issue", Assignee: intent.Assignee,
 		Status: types.StatusOpen, IssueType: types.TypeTask,
 	}, "operator"))
+	const otherItemID = "test-other-item"
+	require.NoError(t, store.CreateIssue(ctx, &types.Issue{
+		ID: otherItemID, Title: "Unrelated test issue", Assignee: "seat-red",
+		Status: types.StatusOpen, IssueType: types.TypeTask,
+	}, "operator"))
 
 	unknown, err := store.ReadSeatAdmission(ctx, intent)
 	require.NoError(t, err)
@@ -52,6 +57,13 @@ func TestSeatAdmissionCommittedClaim(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, settled, replay)
 	require.Equal(t, claimHead, seatFenceTestHead(t, ctx, store))
+	wrongSlug := intent
+	wrongSlug.Assignee = "seat-red"
+	_, err = store.ApplySeatAdmission(ctx, wrongSlug, issueops.SeatCloseConditions{}, nil)
+	require.ErrorIs(t, err, issueops.ErrSeatOperationConflict)
+	_, err = store.ReadSeatAdmission(ctx, wrongSlug)
+	require.ErrorIs(t, err, issueops.ErrSeatOperationConflict)
+	require.Equal(t, claimHead, seatFenceTestHead(t, ctx, store))
 
 	_, err = store.AdvanceSeatFence(ctx, intent.SeatID, 1, 2, "move")
 	require.NoError(t, err)
@@ -72,6 +84,10 @@ func TestSeatAdmissionCommittedClaim(t *testing.T) {
 	conflict.BodySHA256 = strings.Repeat("b", 64)
 	_, err = store.ApplySeatAdmission(ctx, conflict, issueops.SeatCloseConditions{}, nil)
 	require.ErrorIs(t, err, issueops.ErrSeatOperationConflict)
+	_, err = store.ReadSeatAdmission(ctx, wrongSlug)
+	require.ErrorIs(t, err, issueops.ErrSeatOperationConflict)
+	_, err = store.ApplySeatAdmission(ctx, wrongSlug, issueops.SeatCloseConditions{}, nil)
+	require.ErrorIs(t, err, issueops.ErrSeatOperationConflict)
 	wrongNamespace := intent
 	wrongNamespace.TrackerNamespace += "_other"
 	_, err = store.ReadSeatAdmission(ctx, wrongNamespace)
@@ -79,6 +95,14 @@ func TestSeatAdmissionCommittedClaim(t *testing.T) {
 	_, err = store.ApplySeatAdmission(ctx, wrongNamespace, issueops.SeatCloseConditions{}, nil)
 	require.ErrorIs(t, err, issueops.ErrSeatOperationUnavailable)
 	require.Equal(t, moveHead, seatFenceTestHead(t, ctx, store))
+	claimedIssue, err := store.GetIssue(ctx, intent.WorkItemID)
+	require.NoError(t, err)
+	require.Equal(t, types.StatusInProgress, claimedIssue.Status)
+	require.Equal(t, intent.Assignee, claimedIssue.Assignee)
+	otherIssue, err := store.GetIssue(ctx, otherItemID)
+	require.NoError(t, err)
+	require.Equal(t, types.StatusOpen, otherIssue.Status)
+	require.Equal(t, "seat-red", otherIssue.Assignee)
 }
 
 func TestSeatAdmissionFencePublication(t *testing.T) {

@@ -99,7 +99,7 @@ var seatAdmissionCmd = &cobra.Command{
 			return err
 		}
 		if req.intent.Assignee != processActor {
-			return fmt.Errorf("seat-admission requires BEADS_ACTOR to equal the mapped assignee")
+			return fmt.Errorf("seat-admission requires BEADS_ACTOR to equal the mapped assignee_slug")
 		}
 		if args[0] == "read" {
 			req.keyFile = os.Getenv(seatObservationKeyEnv)
@@ -297,7 +297,7 @@ func decodeSeatAdmission(raw []byte, apply bool) (seatAdmissionRequest, error) {
 		"tracker_namespace": &in.TrackerNamespace, "device_id": &in.DeviceID, "epoch": &in.Epoch,
 		"runtime_binding_id": &in.RuntimeBindingID, "session_id": &in.SessionID, "generation": &in.Generation,
 		"operation": &in.Operation, "work_item_id": &in.WorkItemID, "body_sha256": &in.BodySHA256,
-		"assignee": &in.Assignee,
+		"assignee_slug": &in.Assignee,
 	}, map[string]any{
 		"delivery_audit": &audit, "close_reason": &closeReason,
 		"expected_acceptance_digest": &acceptanceDigest, "expected_repo_labels_digest": &labelsDigest,

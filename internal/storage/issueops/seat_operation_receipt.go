@@ -70,7 +70,7 @@ type SeatOperationIntent struct {
 	Operation        SeatOperation     `json:"operation"`
 	WorkItemID       string            `json:"work_item_id"`
 	BodySHA256       string            `json:"body_sha256"`
-	Assignee         string            `json:"assignee"`
+	Assignee         string            `json:"assignee_slug"`
 	DeliveryAudit    SeatDeliveryAudit `json:"delivery_audit,omitzero"`
 }
 

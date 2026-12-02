@@ -215,13 +215,19 @@ func TestApplySeatOperationExactReplayAndWrongAssignee(t *testing.T) {
 
 		other := intent
 		other.BodySHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte("other body")))
-		tx := beginSeatFenceTestTx(t, ctx, store)
-		defer tx.Rollback()
-		if _, err := issueops.ApplySeatOperationInTx(ctx, tx, other, issueops.SeatCloseConditions{}, nil); !errors.Is(err, issueops.ErrSeatOperationConflict) {
-			t.Fatalf("apply another intent under the same request: got %v, want conflict", err)
-		}
-		if n := seatApplyTestFootprint(t, ctx, tx); n != 0 {
-			t.Fatalf("conflicting apply wrote %d publication changes", n)
+		otherSlug := intent
+		otherSlug.Assignee = "seat-red"
+		for _, conflict := range []issueops.SeatOperationIntent{other, otherSlug} {
+			tx := beginSeatFenceTestTx(t, ctx, store)
+			if _, err := issueops.ApplySeatOperationInTx(ctx, tx, conflict, issueops.SeatCloseConditions{}, nil); !errors.Is(err, issueops.ErrSeatOperationConflict) {
+				_ = tx.Rollback()
+				t.Fatalf("apply another intent under the same request: got %v, want conflict", err)
+			}
+			if n := seatApplyTestFootprint(t, ctx, tx); n != 0 {
+				_ = tx.Rollback()
+				t.Fatalf("conflicting apply wrote %d publication changes", n)
+			}
+			_ = tx.Rollback()
 		}
 	})
 

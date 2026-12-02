@@ -139,6 +139,7 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	const (
 		acceptance  = "Settle the exact seat receipt, including UTF-8: Café."
 		holder      = "zagcode-seat-holder-aaaaaaaaaaaa"
+		otherHolder = "zagcode-seat-holder-bbbbbbbbbbbb"
 		seatID      = "registered-seat-0001"
 		closeReason = "Implemented the seat close path and verified its committed receipt."
 	)
@@ -151,7 +152,7 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 		"project_key": "atlas", "seat_id": seatID, "request_id": "request-claim-1",
 		"tracker_namespace": metadata.DoltDatabase, "device_id": "device-0001", "epoch": 1,
 		"runtime_binding_id": "runtime-binding-0001", "session_id": "session-0001", "generation": 1,
-		"operation": "claim", "work_item_id": id, "body_sha256": strings.Repeat("a", 64), "assignee": holder,
+		"operation": "claim", "work_item_id": id, "body_sha256": strings.Repeat("a", 64), "assignee_slug": holder,
 	}
 	closeRead := seatTestWith(claim, map[string]any{
 		"request_id": "request-close-1", "operation": "close", "body_sha256": strings.Repeat("b", 64),
@@ -217,9 +218,10 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	// Early actor refusals run before any store work.
 	claimJSON := seatTestJSON(t, claim)
 	assertRefused("missing actor", admission("", "apply", claimJSON))
-	assertRefused("actor is not the assignee", admission("some-other-holder", "apply", claimJSON))
+	assertRefused("actor is not the assignee_slug", admission(otherHolder, "apply", claimJSON))
+	assertRefused("read actor is not the assignee_slug", admission(otherHolder, "read", claimJSON))
 	assertRefused("actor flag override", admission(holder, "apply", claimJSON, "--actor", holder))
-	fenceAssignee := seatTestJSON(t, seatTestWith(claim, map[string]any{"assignee": seatFenceTestActor}))
+	fenceAssignee := seatTestJSON(t, seatTestWith(claim, map[string]any{"assignee_slug": seatFenceTestActor}))
 	assertRefused("fence actor admission", admission(seatFenceTestActor, "apply", fenceAssignee))
 	assertRefused("admission actor fence read", fence(holder, "read", readFence))
 	assertRefused("missing fence actor", fence("", "read", readFence))
@@ -231,30 +233,36 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	assertRefused("unknown fence mode", fence(seatFenceTestActor, "move", readFence))
 	trimmed := strings.TrimSuffix(string(claimJSON), "}")
 	for name, stdin := range map[string][]byte{
-		"empty stdin":            nil,
-		"trailing object":        append(append([]byte{}, claimJSON...), []byte("{}")...),
-		"trailing garbage":       append(append([]byte{}, claimJSON...), []byte(" x")...),
-		"duplicate key":          []byte(trimmed + `,"epoch":1}`),
-		"unknown key":            []byte(trimmed + `,"extra":"x"}`),
-		"null value":             []byte(strings.Replace(string(claimJSON), `"device_id":"device-0001"`, `"device_id":null`, 1)),
-		"string epoch":           []byte(strings.Replace(string(claimJSON), `"epoch":1`, `"epoch":"1"`, 1)),
-		"fractional epoch":       []byte(strings.Replace(string(claimJSON), `"epoch":1`, `"epoch":1.5`, 1)),
-		"missing key":            seatTestJSON(t, seatTestWith(claim, map[string]any{"session_id": nil})),
-		"invalid UTF-8":          []byte(strings.Replace(string(claimJSON), "device-0001", "device-\xff", 1)),
-		"unpaired surrogate":     []byte(strings.Replace(string(claimJSON), "device-0001", `device-\ud800`, 1)),
-		"oversized":              append(append([]byte{}, claimJSON...), bytes.Repeat([]byte(" "), 64*1024)...),
-		"not an object":          seatTestJSON(t, []any{claim}),
-		"claim delivery audit":   seatTestJSON(t, seatTestWith(claim, map[string]any{"delivery_audit": map[string]any{"result": "passed"}})),
-		"claim close conditions": seatTestJSON(t, seatTestWith(claim, map[string]any{"close_reason": closeReason})),
-		"close apply incomplete": seatTestJSON(t, seatTestWith(closeApply, map[string]any{"expected_repo_labels_digest": nil})),
-		"close missing audit":    seatTestJSON(t, seatTestWith(closeApply, map[string]any{"delivery_audit": nil})),
-		"passed with rationale":  seatTestJSON(t, seatTestWith(closeApply, map[string]any{"delivery_audit": map[string]any{"result": "passed", "rationale": "x"}})),
-		"skipped no rationale":   seatTestJSON(t, seatTestWith(closeApply, map[string]any{"delivery_audit": map[string]any{"result": "skipped"}})),
-		"unknown operation":      seatTestJSON(t, seatTestWith(claim, map[string]any{"operation": "release"})),
+		"empty stdin":                nil,
+		"trailing object":            append(append([]byte{}, claimJSON...), []byte("{}")...),
+		"trailing garbage":           append(append([]byte{}, claimJSON...), []byte(" x")...),
+		"duplicate key":              []byte(trimmed + `,"epoch":1}`),
+		"unknown key":                []byte(trimmed + `,"extra":"x"}`),
+		"null value":                 []byte(strings.Replace(string(claimJSON), `"device_id":"device-0001"`, `"device_id":null`, 1)),
+		"string epoch":               []byte(strings.Replace(string(claimJSON), `"epoch":1`, `"epoch":"1"`, 1)),
+		"fractional epoch":           []byte(strings.Replace(string(claimJSON), `"epoch":1`, `"epoch":1.5`, 1)),
+		"missing key":                seatTestJSON(t, seatTestWith(claim, map[string]any{"session_id": nil})),
+		"invalid UTF-8":              []byte(strings.Replace(string(claimJSON), "device-0001", "device-\xff", 1)),
+		"unpaired surrogate":         []byte(strings.Replace(string(claimJSON), "device-0001", `device-\ud800`, 1)),
+		"oversized":                  append(append([]byte{}, claimJSON...), bytes.Repeat([]byte(" "), 64*1024)...),
+		"not an object":              seatTestJSON(t, []any{claim}),
+		"legacy assignee alias":      seatTestJSON(t, seatTestWith(claim, map[string]any{"assignee_slug": nil, "assignee": holder})),
+		"assignee alias beside slug": seatTestJSON(t, seatTestWith(claim, map[string]any{"assignee": holder})),
+		"missing assignee_slug":      seatTestJSON(t, seatTestWith(claim, map[string]any{"assignee_slug": nil})),
+		"null assignee_slug":         []byte(strings.Replace(string(claimJSON), fmt.Sprintf(`"assignee_slug":%q`, holder), `"assignee_slug":null`, 1)),
+		"claim delivery audit":       seatTestJSON(t, seatTestWith(claim, map[string]any{"delivery_audit": map[string]any{"result": "passed"}})),
+		"claim null delivery audit":  []byte(trimmed + `,"delivery_audit":null}`),
+		"claim close conditions":     seatTestJSON(t, seatTestWith(claim, map[string]any{"close_reason": closeReason})),
+		"close apply incomplete":     seatTestJSON(t, seatTestWith(closeApply, map[string]any{"expected_repo_labels_digest": nil})),
+		"close missing audit":        seatTestJSON(t, seatTestWith(closeApply, map[string]any{"delivery_audit": nil})),
+		"passed with rationale":      seatTestJSON(t, seatTestWith(closeApply, map[string]any{"delivery_audit": map[string]any{"result": "passed", "rationale": "x"}})),
+		"skipped no rationale":       seatTestJSON(t, seatTestWith(closeApply, map[string]any{"delivery_audit": map[string]any{"result": "skipped"}})),
+		"unknown operation":          seatTestJSON(t, seatTestWith(claim, map[string]any{"operation": "release"})),
 	} {
 		assertRefused(name, admission(holder, "apply", stdin))
 	}
 	assertRefused("close read with conditions", admission(holder, "read", seatTestJSON(t, closeApply)))
+	assertRefused("read legacy assignee alias", admission(holder, "read", seatTestJSON(t, seatTestWith(claim, map[string]any{"assignee_slug": nil, "assignee": holder}))))
 	for name, stdin := range map[string][]byte{
 		"advance from zero":     seatTestJSON(t, map[string]any{"seat_id": seatID, "expected_epoch": 0, "next_epoch": 1, "move_id": "move-zero"}),
 		"advance non-adjacent":  seatTestJSON(t, map[string]any{"seat_id": seatID, "expected_epoch": 1, "next_epoch": 3, "move_id": "move-skip"}),
@@ -280,6 +288,7 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	// Before the move, the same protected lookup of a never-applied request
 	// cannot sign anything. Use a separate issue so any stale write is visible.
 	staleID := w.create("Never-applied seat admission", "--assignee", holder)
+	otherID := w.create("Unrelated item for mismatched slug retry", "--assignee", otherHolder)
 	staleClaim := seatTestWith(claim, map[string]any{
 		"request_id": "request-claim-stale", "body_sha256": strings.Repeat("c", 64), "work_item_id": staleID,
 	})
@@ -291,14 +300,25 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	assertResult(admission(holder, "apply", claimJSON), settled(claim, "acquired"))
 	assertResult(admission(holder, "read", claimJSON, "--readonly"), settled(claim, "acquired"))
 	assertResult(admission(holder, "apply", claimJSON), settled(claim, "acquired"))
+	wrongSlugClaim := seatTestJSON(t, seatTestWith(claim, map[string]any{"assignee_slug": otherHolder}))
+	assertRefused("apply mismatched assignee_slug after committed claim", admission(otherHolder, "apply", wrongSlugClaim))
+	assertRefused("read mismatched assignee_slug after committed claim", admission(otherHolder, "read", wrongSlugClaim, "--readonly"))
+	assertRefused("read committed claim with mismatched actor", admission(otherHolder, "read", claimJSON, "--readonly"))
 	if issue := w.showJSON(id); issue["status"] != "in_progress" || issue["assignee"] != holder {
 		t.Fatalf("claimed issue = %v", issue)
+	}
+	if issue := w.showJSON(otherID); issue["status"] != "open" || issue["assignee"] != otherHolder {
+		t.Fatalf("unrelated issue changed by mismatched slug retry: %v", issue)
 	}
 
 	// Exact ordinary close, then readback without the effect fields.
 	assertResult(admission(holder, "read", seatTestJSON(t, closeRead)), map[string]any{"status": "unknown"})
 	assertResult(admission(holder, "apply", seatTestJSON(t, closeApply)), settled(closeRead, "closed"))
 	assertResult(admission(holder, "read", seatTestJSON(t, closeRead)), settled(closeRead, "closed"))
+	wrongSlugCloseRead := seatTestJSON(t, seatTestWith(closeRead, map[string]any{"assignee_slug": otherHolder}))
+	wrongSlugCloseApply := seatTestJSON(t, seatTestWith(closeApply, map[string]any{"assignee_slug": otherHolder}))
+	assertRefused("apply mismatched assignee_slug after committed close", admission(otherHolder, "apply", wrongSlugCloseApply))
+	assertRefused("read mismatched assignee_slug after committed close", admission(otherHolder, "read", wrongSlugCloseRead, "--readonly"))
 	if issue := w.showJSON(id); issue["status"] != "closed" {
 		t.Fatalf("closed issue = %v", issue)
 	}
@@ -311,6 +331,9 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	assertResult(fence(seatFenceTestActor, "read", readFence), fenceRow(2, "move-0001"))
 	assertResult(admissionWithKey(keyFile, holder, "read", claimJSON, "--readonly"), settled(claim, "acquired"))
 	assertResult(admissionWithKey(keyFile, holder, "read", seatTestJSON(t, closeRead), "--readonly"), settled(closeRead, "closed"))
+	assertRefused("post-move read mismatched assignee_slug after committed claim", admissionWithKey(keyFile, otherHolder, "read", wrongSlugClaim, "--readonly"))
+	assertRefused("post-move read mismatched assignee_slug after committed close", admissionWithKey(keyFile, otherHolder, "read", wrongSlugCloseRead, "--readonly"))
+	assertRefused("post-move read stale with mismatched actor", admissionWithKey(keyFile, otherHolder, "read", stale, "--readonly"))
 
 	assertRefused("missing observation seed", admission(holder, "read", stale, "--readonly"))
 	for _, size := range []int{31, 33, 64} {
@@ -326,7 +349,7 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	}
 
 	wantMiss := func(intent map[string]any) map[string]any {
-		durable := seatTestWith(intent, map[string]any{"assignee": nil})
+		durable := maps.Clone(intent)
 		if intent["operation"] == "claim" {
 			durable["delivery_audit"] = nil
 		}
@@ -348,6 +371,9 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	assertSeatMissObservation(t, admissionWithKey(keyFile, holder, "read", stale, "--readonly"), publicKey, wantMiss(staleClaim))
 	if issue := w.showJSON(staleID); issue["status"] != "open" || issue["assignee"] != holder {
 		t.Fatalf("old admission changed the issue: %v", issue)
+	}
+	if issue := w.showJSON(otherID); issue["status"] != "open" || issue["assignee"] != otherHolder {
+		t.Fatalf("unrelated issue changed after move: %v", issue)
 	}
 
 	// Ordinary init and issue prefix behavior are unaffected.

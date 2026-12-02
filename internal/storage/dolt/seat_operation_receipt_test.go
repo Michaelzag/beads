@@ -92,6 +92,18 @@ func TestSeatOperationReceiptCommittedLifecycle(t *testing.T) {
 
 	tx = beginSeatFenceTestTx(t, ctx, store)
 	assertSeatOperationTestRead(t, ctx, tx, claim, claimSettled, nil)
+	claimCoords, err := json.Marshal([3]string{claim.ProjectKey, claim.SeatID, claim.RequestID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var storedClaim string
+	if err := tx.QueryRowContext(ctx, "SELECT value FROM metadata AS OF 'HEAD' WHERE `key` = ?",
+		fmt.Sprintf("_seat_operation_receipt_v1:%x", sha256.Sum256(claimCoords))).Scan(&storedClaim); err != nil {
+		t.Fatalf("read raw committed claim receipt: %v", err)
+	}
+	if !strings.Contains(storedClaim, `"assignee_slug":"seat-blue"`) || strings.Contains(storedClaim, `"assignee":`) || strings.Contains(storedClaim, `"delivery_audit"`) {
+		t.Fatalf("unexpected raw claim receipt JSON: %s", storedClaim)
+	}
 	if err := issueops.TouchSeatFenceInTx(ctx, tx, closeIntent.SeatID, 1); err != nil {
 		t.Fatalf("touch close epoch: %v", err)
 	}
@@ -149,6 +161,7 @@ func TestSeatOperationReceiptCommittedLifecycle(t *testing.T) {
 	assertSeatOperationTestRead(t, ctx, tx, claim, claimSettled, nil)
 	assertSeatOperationTestRead(t, ctx, tx, closeIntent, closeSettled, nil)
 	assertSeatOperationTestRead(t, ctx, tx, otherBody, issueops.SeatOperationReadResult{}, issueops.ErrSeatOperationConflict)
+	assertSeatOperationTestRead(t, ctx, tx, otherAssignee, issueops.SeatOperationReadResult{}, issueops.ErrSeatOperationConflict)
 	otherNamespace.RequestID = "missing-claim"
 	assertSeatOperationTestRead(t, ctx, tx, otherNamespace, issueops.SeatOperationReadResult{}, issueops.ErrSeatOperationUnavailable)
 }
@@ -185,6 +198,8 @@ func TestSeatOperationReceiptRejectsInvalidShape(t *testing.T) {
 		{"free-form refusal", func(r *issueops.SeatOperationReceipt) {
 			r.Disposition, r.Reason = issueops.SeatOperationRefused, "free-form"
 		}},
+		{"empty assignee_slug", func(r *issueops.SeatOperationReceipt) { r.Assignee = "" }},
+		{"padded assignee_slug", func(r *issueops.SeatOperationReceipt) { r.Assignee = " seat-blue " }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := valid
@@ -212,6 +227,22 @@ func TestSeatOperationReceiptRejectsInvalidShape(t *testing.T) {
 	if corrupt == string(canonical) {
 		t.Fatalf("passed audit did not encode as expected: %s", canonical)
 	}
+	legacyIntent := intent
+	legacyIntent.RequestID = "request-legacy-alias"
+	legacyValid := issueops.SeatOperationReceipt{SeatOperationIntent: legacyIntent, Disposition: issueops.SeatOperationClosed}
+	legacyCoords, err := json.Marshal([3]string{legacyIntent.ProjectKey, legacyIntent.SeatID, legacyIntent.RequestID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyKey := fmt.Sprintf("_seat_operation_receipt_v1:%x", sha256.Sum256(legacyCoords))
+	legacyCanonical, err := json.Marshal(legacyValid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyAlias := strings.Replace(string(legacyCanonical), `"assignee_slug":`, `"assignee":`, 1)
+	if legacyAlias == string(legacyCanonical) {
+		t.Fatalf("receipt did not encode assignee_slug as expected: %s", legacyCanonical)
+	}
 	tx = beginSeatFenceTestTx(t, ctx, store)
 	if advanced, err := issueops.AdvanceSeatFenceInTx(ctx, tx, intent.SeatID, 0, 1, "provision"); err != nil || !advanced {
 		t.Fatalf("provision: advanced=%t, err=%v", advanced, err)
@@ -224,7 +255,7 @@ func TestSeatOperationReceiptRejectsInvalidShape(t *testing.T) {
 	if advanced, err := issueops.AdvanceSeatFenceInTx(ctx, tx, intent.SeatID, 1, 2, "move"); err != nil || !advanced {
 		t.Fatalf("advance: advanced=%t, err=%v", advanced, err)
 	}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO metadata (`key`, value) VALUES (?, ?)", key, corrupt); err != nil {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO metadata (`key`, value) VALUES (?, ?), (?, ?)", key, corrupt, legacyKey, legacyAlias); err != nil {
 		t.Fatalf("plant invalid metadata: %v", err)
 	}
 	stageSeatFenceTestMetadata(t, ctx, tx)
@@ -234,6 +265,7 @@ func TestSeatOperationReceiptRejectsInvalidShape(t *testing.T) {
 	tx = beginSeatFenceTestTx(t, ctx, store)
 	defer tx.Rollback()
 	assertSeatOperationTestRead(t, ctx, tx, intent, issueops.SeatOperationReadResult{}, issueops.ErrSeatOperationUnavailable)
+	assertSeatOperationTestRead(t, ctx, tx, legacyIntent, issueops.SeatOperationReadResult{}, issueops.ErrSeatOperationUnavailable)
 }
 
 func TestSeatOperationReceiptPausedMutationLosesToMove(t *testing.T) {
