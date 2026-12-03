@@ -282,17 +282,9 @@ func checkCloseClaimInTx(ctx context.Context, tx *sql.Tx, intent storage.CloseCl
 	if issue.Assignee != intent.ExpectedAssignee || (mode != storage.CloseAssignedExecute && issue.Status != types.StatusInProgress) {
 		return storage.CloseClaimCustodyMismatch, nil
 	}
-	if digestCloseClaimText(issue.AcceptanceCriteria) != intent.ExpectedAcceptanceDigest {
-		return storage.CloseClaimCustodyMismatch, nil
-	}
-	var repoLabels []string
-	for _, label := range issue.Labels {
-		if strings.HasPrefix(label, "repo:") {
-			repoLabels = append(repoLabels, label)
-		}
-	}
-	slices.Sort(repoLabels)
-	if digestCloseClaimText(strings.Join(repoLabels, "\n")) != intent.ExpectedRepoLabelsDigest {
+	_, view := closeSnapshotDigests(issue.AcceptanceCriteria, issue.Labels)
+	if view.ExpectedAcceptanceDigest != intent.ExpectedAcceptanceDigest ||
+		view.ExpectedRepoLabelsDigest != intent.ExpectedRepoLabelsDigest {
 		return storage.CloseClaimCustodyMismatch, nil
 	}
 	if mode == storage.CloseClaimRefuseIfMissing {
@@ -343,4 +335,24 @@ func checkCloseClaimInTx(ctx context.Context, tx *sql.Tx, intent storage.CloseCl
 
 func digestCloseClaimText(value string) string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(value)))
+}
+
+// closeSnapshotDigests returns literal repo labels in their read order and
+// hashes them in the bytewise-sorted order required by the close CAS.
+func closeSnapshotDigests(acceptance string, labels []string) ([]string, SeatCloseView) {
+	repoLabels := []string{}
+	for _, label := range labels {
+		if strings.HasPrefix(label, "repo:") {
+			repoLabels = append(repoLabels, label)
+		}
+	}
+	digestLabels := repoLabels
+	if !slices.IsSorted(digestLabels) {
+		digestLabels = slices.Clone(repoLabels)
+		slices.Sort(digestLabels)
+	}
+	return repoLabels, SeatCloseView{
+		ExpectedAcceptanceDigest: digestCloseClaimText(acceptance),
+		ExpectedRepoLabelsDigest: digestCloseClaimText(strings.Join(digestLabels, "\n")),
+	}
 }

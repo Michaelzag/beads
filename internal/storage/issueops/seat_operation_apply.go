@@ -51,17 +51,8 @@ func ReadSeatCloseViewInTx(ctx context.Context, tx *sql.Tx, intent SeatOperation
 	if issue.ID != intent.WorkItemID {
 		return SeatCloseView{}, fmt.Errorf("%w: work item ID did not match exactly", ErrSeatOperationUnavailable)
 	}
-	var repoLabels []string
-	for _, label := range issue.Labels {
-		if strings.HasPrefix(label, "repo:") {
-			repoLabels = append(repoLabels, label)
-		}
-	}
-	slices.Sort(repoLabels)
-	return SeatCloseView{
-		ExpectedAcceptanceDigest: digestCloseClaimText(issue.AcceptanceCriteria),
-		ExpectedRepoLabelsDigest: digestCloseClaimText(strings.Join(repoLabels, "\n")),
-	}, nil
+	_, view := closeSnapshotDigests(issue.AcceptanceCriteria, issue.Labels)
+	return view, nil
 }
 
 // SeatOperationApplyResult is either a committed readback or a new staged
