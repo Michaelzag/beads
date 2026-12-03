@@ -616,7 +616,7 @@ func isSeatProtocolCommand(name string) bool {
 }
 
 func isGuardedTrackerCommand(name string) bool {
-	return isConditionalCloseCommand(name) || name == "claim-assigned" || isSeatProtocolCommand(name)
+	return isConditionalCloseCommand(name) || name == "claim-assigned" || name == "ordinary-close-snapshot" || isSeatProtocolCommand(name)
 }
 
 var rootCmd = &cobra.Command{
