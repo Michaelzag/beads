@@ -40,7 +40,8 @@ func TableRouting(issue *types.Issue) (issueTable, eventTable string) {
 }
 
 // InsertIssueIntoTable inserts an issue into the specified table ("issues" or "wisps"),
-// using ON DUPLICATE KEY UPDATE to handle pre-existing records gracefully.
+// using ON DUPLICATE KEY UPDATE to handle pre-existing records gracefully. An
+// issues upsert keeps the stored holder lineage only if the assignee is unchanged.
 //
 //nolint:gosec // G201: table is a hardcoded constant ("issues" or "wisps")
 func InsertIssueIntoTable(ctx context.Context, tx *sql.Tx, table string, issue *types.Issue) error {
@@ -67,7 +68,7 @@ func InsertIssueIntoTable(ctx context.Context, tx *sql.Tx, table string, issue *
 			?, ?, ?
 		)
 		ON DUPLICATE KEY UPDATE
-			content_hash = VALUES(content_hash),
+			%scontent_hash = VALUES(content_hash),
 			title = VALUES(title),
 			description = VALUES(description),
 			design = VALUES(design),
@@ -85,7 +86,7 @@ func InsertIssueIntoTable(ctx context.Context, tx *sql.Tx, table string, issue *
 			source_repo = VALUES(source_repo),
 			close_reason = VALUES(close_reason),
 			metadata = VALUES(metadata)
-	`, table),
+	`, table, HolderLineageUpsertAssignment(table)),
 		issue.ID, issue.ContentHash, issue.Title, issue.Description, issue.Design, issue.AcceptanceCriteria, issue.Notes,
 		issue.Status, issue.Priority, issue.IssueType, NullString(issue.Assignee), NullInt(issue.EstimatedMinutes),
 		issue.CreatedAt, issue.CreatedBy, issue.Owner, issue.UpdatedAt, issue.StartedAt, issue.ClosedAt, NullStringPtr(issue.ExternalRef), issue.SpecID,

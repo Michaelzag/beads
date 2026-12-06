@@ -172,6 +172,11 @@ items, plus:
 - `acceptance_criteria` (string)
 - `dependencies` (object[]): Full dependency records
 - `comments` (object[]): Comment thread
+- `holder_lineage` (string|null): Opaque UUID that the database replaces
+  whenever the assignee changes, including away and back to the same
+  assignee. Other edits keep it. Read in the same row read as `status` and
+  `assignee`. Null for a wisp, or for an issue row that has no lineage yet;
+  a seat claim refuses such a row.
 
 ### `import --json`
 

@@ -98,10 +98,16 @@ const (
 
 // SeatOperationReceipt is a claim or close disposition bound to the full intent.
 // Even refusals are authoritative only when read from a Dolt commit.
+//
+// HolderLineage is the issue's holder lineage that the acquiring claim saw in
+// its own transaction. It matches the issue's current lineage only while the
+// assignment the claim acquired is unbroken. Every new acquired receipt has
+// one; an acquired receipt written before lineages existed decodes without it.
 type SeatOperationReceipt struct {
 	SeatOperationIntent
-	Disposition SeatOperationDisposition   `json:"disposition"`
-	Reason      SeatOperationRefusalReason `json:"reason,omitempty"`
+	Disposition   SeatOperationDisposition   `json:"disposition"`
+	Reason        SeatOperationRefusalReason `json:"reason,omitempty"`
+	HolderLineage string                     `json:"holder_lineage,omitempty"`
 }
 
 type SeatOperationReadStatus string
@@ -123,10 +129,13 @@ type SeatOperationReadResult struct {
 
 // RecordSeatOperationInTx inserts one receipt into the caller's transaction.
 // The caller must first touch the exact seat fence, then evaluate the mutation
-// and its disposition in the same transaction. Roll back on any error and
-// publish metadata and the mutation atomically before acknowledging settlement.
+// and its disposition in the same transaction. An acquired receipt must carry
+// the holder lineage read after the claim in that transaction. Roll back on any
+// error and publish metadata and the mutation atomically before acknowledging
+// settlement.
 func RecordSeatOperationInTx(ctx context.Context, tx *sql.Tx, receipt SeatOperationReceipt) error {
-	if !receipt.SeatOperationIntent.valid() || !receipt.validDisposition() {
+	if !receipt.SeatOperationIntent.valid() || !receipt.validDisposition() ||
+		(receipt.Disposition == SeatOperationAcquired && receipt.HolderLineage == "") {
 		return ErrSeatOperationInvalid
 	}
 	var namespace string
@@ -235,6 +244,9 @@ func (intent SeatOperationIntent) valid() bool {
 }
 
 func (receipt SeatOperationReceipt) validDisposition() bool {
+	if receipt.HolderLineage != "" && (receipt.Disposition != SeatOperationAcquired || !validHolderLineage(receipt.HolderLineage)) {
+		return false
+	}
 	switch receipt.Disposition {
 	case SeatOperationAcquired:
 		return receipt.Operation == SeatOperationClaim && receipt.Reason == ""

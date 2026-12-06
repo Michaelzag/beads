@@ -137,7 +137,7 @@ var showCmd = &cobra.Command{
 					DependencyCount: &d.DependencyCount,
 					CommentCount:    &d.CommentCount,
 				}
-				allDetails = append(allDetails, newShowIssueJSON(details, d.GuardToken))
+				allDetails = append(allDetails, newShowIssueJSON(details, d.GuardedIssue))
 				continue
 			}
 			// Resolve and get issue with routing (e.g., gt-xyz routes to another rig)
@@ -168,8 +168,8 @@ var showCmd = &cobra.Command{
 			}
 
 			if jsonOutput {
-				// Status, parent edge and guard_token come from one snapshot, so
-				// update --if-guard refuses if any of them changed since.
+				// Status, holder_lineage, parent edge and guard_token come from
+				// one snapshot, so update --if-guard refuses if any of them changed since.
 				snap, err := readGuardedIssue(ctx, issueStore, issue.ID)
 				if err != nil {
 					result.Close()
@@ -245,7 +245,7 @@ var showCmd = &cobra.Command{
 					}
 				}
 
-				allDetails = append(allDetails, newShowIssueJSON(details, snap.GuardToken))
+				allDetails = append(allDetails, newShowIssueJSON(details, *snap))
 				result.Close()
 				continue
 			}
@@ -458,14 +458,18 @@ var showCmd = &cobra.Command{
 	},
 }
 
-// showIssueJSON adds the issue's guard token to show --json. A null token
-// means no guarded writer has set one; update --if-guard "" expects that.
+// showIssueJSON adds the issue's guard token and holder lineage to show
+// --json. A null token means no guarded writer has set one; update --if-guard
+// "" expects that. The holder lineage comes from the same row read as status
+// and assignee and changes whenever the assignee does; it is null for a wisp
+// or a row without one.
 type showIssueJSON struct {
 	*types.IssueDetails
-	GuardToken *string `json:"guard_token"`
+	GuardToken    *string `json:"guard_token"`
+	HolderLineage *string `json:"holder_lineage"`
 }
 
-func newShowIssueJSON(details *types.IssueDetails, token string) *showIssueJSON {
+func newShowIssueJSON(details *types.IssueDetails, snap storage.GuardedIssue) *showIssueJSON {
 	for _, dep := range details.Dependencies {
 		if dep.DependencyType == types.DepParentChild {
 			details.Parent = &dep.ID
@@ -478,8 +482,11 @@ func newShowIssueJSON(details *types.IssueDetails, token string) *showIssueJSON 
 		return cmp.Or(cmp.Compare(a.DependencyType, b.DependencyType), cmp.Compare(a.ID, b.ID))
 	})
 	result := &showIssueJSON{IssueDetails: details}
-	if token != "" {
-		result.GuardToken = &token
+	if snap.GuardToken != "" {
+		result.GuardToken = &snap.GuardToken
+	}
+	if snap.HolderLineage != "" {
+		result.HolderLineage = &snap.HolderLineage
 	}
 	return result
 }

@@ -36,14 +36,15 @@ func TestSeatAdmissionCommittedClaim(t *testing.T) {
 	before := seatFenceTestHead(t, ctx, store)
 	settled, err := store.ApplySeatAdmission(ctx, intent, issueops.SeatCloseConditions{}, nil)
 	require.NoError(t, err)
+	claimHead := seatFenceTestHead(t, ctx, store)
 	require.Equal(t, issueops.SeatOperationReadResult{
 		Status: issueops.SeatOperationSettled,
 		Receipt: &issueops.SeatOperationReceipt{
 			SeatOperationIntent: intent,
 			Disposition:         issueops.SeatOperationAcquired,
+			HolderLineage:       holderLineageTestRead(t, ctx, store.db, claimHead, intent.WorkItemID),
 		},
 	}, settled)
-	claimHead := seatFenceTestHead(t, ctx, store)
 	require.NotEqual(t, before, claimHead)
 	var status types.Status
 	require.NoError(t, store.db.QueryRowContext(ctx,

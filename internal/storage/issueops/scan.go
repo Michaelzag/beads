@@ -178,6 +178,26 @@ func ScanIssueFrom(s IssueScanner) (*types.Issue, error) {
 	return &issue, nil
 }
 
+// ScanIssueWithExtraFrom scans a row that selected IssueSelectColumns followed
+// by one trailing column per extra destination, in one Scan call.
+func ScanIssueWithExtraFrom(s IssueScanner, extra ...any) (*types.Issue, error) {
+	if len(extra) == 0 {
+		return ScanIssueFrom(s)
+	}
+	return ScanIssueFrom(extraColumnScanner{scanner: s, extra: extra})
+}
+
+type extraColumnScanner struct {
+	scanner IssueScanner
+	extra   []any
+}
+
+func (e extraColumnScanner) Scan(dest ...any) error {
+	all := make([]any, 0, len(dest)+len(e.extra))
+	all = append(all, dest...)
+	return e.scanner.Scan(append(all, e.extra...)...)
+}
+
 // ParseTimeString parses a time string from database TEXT columns (non-nullable).
 // Supports RFC3339Nano, RFC3339, and MySQL DATETIME format.
 func ParseTimeString(s string) time.Time {

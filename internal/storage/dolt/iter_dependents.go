@@ -218,32 +218,12 @@ func trimSpaces(b []byte) []byte {
 }
 
 // scanIssueWithDepTypeFrom scans a row that contains all IssueSelectColumns
-// followed by a single dep_type column. Mirrors ScanIssueFrom from issueops
-// but with the trailing dep_type field.
+// followed by a single dep_type column.
 func scanIssueWithDepTypeFrom(rows *sql.Rows) (*types.Issue, string, error) {
-	// Reuse ScanIssueFrom by wrapping rows in a Scan adapter that consumes
-	// the trailing dep_type. ScanIssueFrom expects the exact column count
-	// of IssueSelectColumns; the JOIN query selects one extra column, so we
-	// bind the trailing field explicitly.
 	var depType string
-	rowAdapter := &issueWithExtraScan{rows: rows, extra: []any{&depType}}
-	iss, err := issueops.ScanIssueFrom(rowAdapter)
+	iss, err := issueops.ScanIssueWithExtraFrom(rows, &depType)
 	if err != nil {
 		return nil, "", err
 	}
 	return iss, depType, nil
-}
-
-// issueWithExtraScan adapts a *sql.Rows so ScanIssueFrom consumes the
-// IssueSelectColumns AND the trailing dep_type column in one Scan call.
-type issueWithExtraScan struct {
-	rows  *sql.Rows
-	extra []any
-}
-
-func (a *issueWithExtraScan) Scan(dest ...any) error {
-	all := make([]any, 0, len(dest)+len(a.extra))
-	all = append(all, dest...)
-	all = append(all, a.extra...)
-	return a.rows.Scan(all...)
 }
