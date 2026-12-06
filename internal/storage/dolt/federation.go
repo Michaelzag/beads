@@ -2,6 +2,7 @@ package dolt
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -60,50 +61,33 @@ func (s *DoltStore) PullFrom(ctx context.Context, peer string) ([]storage.Confli
 		return nil, err
 	}
 	gitProtocol := s.isPeerGitProtocolRemote(ctx, peer)
-	p, err := s.GetFederationPeer(ctx, peer)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get peer credentials: %w", err)
-	}
-	var creds *remoteCredentials
-	if p.Username != "" || p.Password != "" {
-		creds = &remoteCredentials{username: p.Username, password: p.Password}
-	}
-
 	var conflicts []storage.Conflict
-	finish := func(ctx context.Context, pullErr error) error {
-		conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
-		if pullErr != nil {
-			c, err := versioncontrolops.GetConflicts(ctx, conn)
-			if err != nil || len(c) == 0 {
-				return fmt.Errorf("failed to pull from peer %s: %w", peer, pullErr)
-			}
+	finish := func(pullErr error) error {
+		if pullErr == nil {
+			return nil
+		}
+		// A refusal to acquire the fence is not a merge conflict.
+		var refusal publicationLockError
+		if errors.As(pullErr, &refusal) {
+			return pullErr
+		}
+		c, err := s.GetConflicts(ctx)
+		if err == nil && len(c) > 0 {
 			conflicts = c
+			return nil
 		}
-		_ = s.updatePeerLastSync(ctx, peer) // Best effort, as in withPeerCredentials.
-		return nil
+		return fmt.Errorf("failed to pull from peer %s: %w", peer, pullErr)
 	}
-	if gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
-		err := s.runPullPublication(ctx, s.db, func(ctx context.Context) error {
-			return finish(ctx, s.doltCLIPullFromPeer(ctx, peer, creds))
-		})
-		return conflicts, err
-	}
-
-	err = withEnvCredentials(creds, func() error {
-		// Reserve the ordinary session BEFORE acquiring the named lock on
-		// the separate long-timeout session. Otherwise a waiting writer
-		// can exhaust the ordinary pool while we need it for conflict
-		// inspection and last_sync (both ordinary-timeout in base).
-		conn, err := s.db.Conn(ctx)
-		if err != nil {
-			return err
+	err := s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
+		if gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
+			return finish(s.doltCLIPullFromPeer(ctx, peer, creds))
 		}
-		defer conn.Close()
-		ordinary := context.WithValue(ctx, publicationScopeKey{}, publicationScope{s, conn})
-		return s.withPullPublication(ctx, func(ctx context.Context) error {
-			// The long session holds the fence through both transactions;
-			// the reserved ordinary session must not re-acquire it.
-			return finish(ordinary, s.pullPeerSQL(ctx, peer))
+		return withEnvCredentials(creds, func() error {
+			// Release the long session before inspecting conflicts on the
+			// ordinary pool. withPeerCredentials separately fences last_sync.
+			return finish(s.withPullPublication(ctx, func(ctx context.Context) error {
+				return s.pullPeerSQL(ctx, peer)
+			}))
 		})
 	})
 	return conflicts, err
@@ -540,15 +524,18 @@ func (s *DoltStore) doltCLIPushRefToPeer(ctx context.Context, peer string, refsp
 }
 
 func (s *DoltStore) doltCLIPullFromPeer(ctx context.Context, peer string, creds *remoteCredentials) error {
-	cmd := exec.CommandContext(ctx, "dolt", "pull", peer, s.branch) // #nosec G204 -- fixed command with validated peer/branch
-	cmd.Dir = s.CLIDir()
-	creds.applyToCmd(cmd)
-	bindPullChild(cmd)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to pull from peer %s: %s: %w", peer, strings.TrimSpace(string(out)), err)
-	}
-	return nil
+	// The peer CLI path has only the caller's deadline in base.
+	return s.withCLIPullPublication(ctx, 0, func(ctx context.Context) error {
+		cmd := exec.CommandContext(ctx, "dolt", "pull", peer, s.branch) // #nosec G204 -- fixed command with validated peer/branch
+		cmd.Dir = s.CLIDir()
+		creds.applyToCmd(cmd)
+		bindPullChild(cmd)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("failed to pull from peer %s: %s: %w", peer, strings.TrimSpace(string(out)), err)
+		}
+		return nil
+	})
 }
 
 func (s *DoltStore) doltCLIFetchFromPeer(ctx context.Context, peer string, creds *remoteCredentials) error {

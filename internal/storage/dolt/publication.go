@@ -19,6 +19,12 @@ type publicationScope struct {
 
 type publicationScopeKey struct{}
 
+// publicationLockError distinguishes a fail-closed refusal from an error
+// returned by the pull itself (which may be reported as merge conflicts).
+type publicationLockError struct{ error }
+
+func (e publicationLockError) Unwrap() error { return e.error }
+
 func (s *DoltStore) lockPublication(ctx context.Context) (context.Context, func(), error) {
 	if scope, ok := ctx.Value(publicationScopeKey{}).(publicationScope); ok && scope.store == s {
 		return ctx, func() {}, nil
@@ -32,10 +38,15 @@ func (s *DoltStore) lockPublicationOnDB(ctx context.Context, db *sql.DB) (contex
 	if err != nil {
 		return ctx, nil, fmt.Errorf("pin publication connection: %w", err)
 	}
+	return s.lockPublicationOnConn(ctx, conn)
+}
+
+// lockPublicationOnConn takes ownership of conn, including on error.
+func (s *DoltStore) lockPublicationOnConn(ctx context.Context, conn *sql.Conn) (context.Context, func(), error) {
 	unlock, err := schema.AcquirePublicationLock(ctx, conn)
 	if err != nil {
 		_ = conn.Close()
-		return ctx, nil, err
+		return ctx, nil, publicationLockError{err}
 	}
 	return context.WithValue(ctx, publicationScopeKey{}, publicationScope{s, conn}), func() {
 		unlock()

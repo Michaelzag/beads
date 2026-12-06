@@ -2090,27 +2090,23 @@ func (s *DoltStore) doltCLIPush(ctx context.Context, remote string, force bool, 
 
 // doltCLIPull runs the original CLI pull while its parent holds the publication lock.
 func (s *DoltStore) doltCLIPull(ctx context.Context, remote string, creds *remoteCredentials) error {
-	ctx, cancel := context.WithTimeout(ctx, cliExecTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "dolt", "pull", remote, s.branch) // #nosec G204 -- fixed command
-	cmd.Dir = s.CLIDir()
-	creds.applyToCmd(cmd)
-	if s.isS3Remote(ctx, remote) {
-		applyS3ChecksumEnvToCmd(cmd)
-	}
-	bindPullChild(cmd)
-	// Routing (including the S3 lookup above) uses the original ordinary
-	// pool before we reserve its connection for the CLI child.
-	ctx, unlock, err := s.lockPublication(ctx)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("dolt pull failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
+	var s3 bool
+	return runMainCLIPullBudget(ctx, cliExecTimeout, func(ctx context.Context) {
+		s3 = s.isS3Remote(ctx, remote)
+	}, s.withCLIPullPublication, func(ctx context.Context) error {
+		cmd := exec.CommandContext(ctx, "dolt", "pull", remote, s.branch) // #nosec G204 -- fixed command
+		cmd.Dir = s.CLIDir()
+		creds.applyToCmd(cmd)
+		if s3 {
+			applyS3ChecksumEnvToCmd(cmd)
+		}
+		bindPullChild(cmd)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("dolt pull failed: %s: %w", strings.TrimSpace(string(out)), err)
+		}
+		return nil
+	})
 }
 
 // Push pushes commits to the remote.
@@ -2210,7 +2206,7 @@ func (s *DoltStore) pushToRemote(ctx context.Context, remote string, force bool)
 
 // Pull pulls changes from the remote.
 // Passes branch explicitly to avoid "did not specify a branch" errors.
-// CLI and SQL routes hold the publication fence across the entire pull.
+// The pre-pull commit and the remote transfer take separate publication fences.
 //
 // If the pull results in merge conflicts on the metadata table only (e.g., from
 // stale dolt_auto_push_* rows on multi-machine setups), the conflicts are
@@ -2292,12 +2288,69 @@ func (s *DoltStore) withPullPublication(ctx context.Context, pull func(context.C
 }
 
 func (s *DoltStore) runPullPublication(ctx context.Context, db *sql.DB, pull func(context.Context) error) error {
-	ctx, unlock, err := s.lockPublicationOnDB(ctx, db)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		// Base begins the transaction directly on this one-shot pool.
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	ctx, unlock, err := s.lockPublicationOnConn(ctx, conn)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	return pull(ctx)
+}
+
+// runMainCLIPullBudget charges the unfenced S3 lookup to base's child budget.
+// Pause that budget only while opening/acquiring the separate holder. The
+// caller's deadline is never paused.
+func runMainCLIPullBudget(ctx context.Context, timeout time.Duration, lookup func(context.Context), hold func(context.Context, time.Duration, func(context.Context) error) error, child func(context.Context) error) error {
+	deadline := time.Now().Add(timeout)
+	lookupCtx, cancel := context.WithDeadline(ctx, deadline)
+	lookup(lookupCtx)
+	remaining := time.Until(deadline)
+	expired := lookupCtx.Err() != nil || remaining <= 0
+	cancel()
+	if expired {
+		// Preserve the original CommandContext error (including exec's
+		// executable lookup error). The expired context prevents launch,
+		// and we need not acquire a publication holder.
+		expiredCtx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		return child(expiredCtx)
+	}
+	return hold(ctx, remaining, child)
+}
+
+// withCLIPullPublication uses the ordinary DSN, but not the ordinary pool:
+// an idle holder must never reserve a slot needed by unrelated ordinary reads.
+// No publication scope is exported, since the CLI is a separate session.
+func (s *DoltStore) withCLIPullPublication(ctx context.Context, timeout time.Duration, child func(context.Context) error) error {
+	db, err := sql.Open("mysql", s.connStr)
+	if err != nil {
+		return publicationLockError{fmt.Errorf("open CLI publication holder: %w", err)}
+	}
+	defer db.Close()
+	return runCLIPullPublication(ctx, db, timeout, child)
+}
+
+func runCLIPullPublication(ctx context.Context, db *sql.DB, timeout time.Duration, child func(context.Context) error) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return publicationLockError{fmt.Errorf("connect CLI publication holder: %w", err)}
+	}
+	defer conn.Close()
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return publicationLockError{err}
+	}
+	defer unlock()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	return child(ctx)
 }
 
 // pullWithAutoResolve preserves the original DOLT_PULL refusal, merge message,

@@ -164,7 +164,31 @@ func TestPublicationParticipation(t *testing.T) {
 	}
 	const dolt = "internal/storage/dolt/"
 	before(dolt+"publication.go", "beginPublicationTx", "lockPublication", "conn.BeginTx")
-	before(dolt+"publication.go", "lockPublicationOnDB", "schema.AcquirePublicationLock", "context.WithValue")
+	before(dolt+"publication.go", "lockPublicationOnConn", "schema.AcquirePublicationLock", "context.WithValue")
+	before(dolt+"publication.go", "lockPublicationOnDB", "db.Conn", "lockPublicationOnConn")
+	// A publication scope may only be constructed by the session-acquisition
+	// helper; the lock on some other connection never authorizes a write.
+	for path, file := range parsed {
+		if !strings.HasPrefix(path, dolt) {
+			continue
+		}
+		for _, decl := range file.Decls {
+			ast.Inspect(decl, func(node ast.Node) bool {
+				lit, ok := node.(*ast.CompositeLit)
+				if !ok {
+					return true
+				}
+				typ, ok := lit.Type.(*ast.Ident)
+				if ok && typ.Name == "publicationScope" {
+					fn, ok := decl.(*ast.FuncDecl)
+					if path != dolt+"publication.go" || !ok || fn.Name.Name != "lockPublicationOnConn" {
+						t.Errorf("%s: publicationScope constructed outside lockPublicationOnConn", fset.Position(lit.Pos()))
+					}
+				}
+				return true
+			})
+		}
+	}
 	before(dolt+"store.go", "withWriteTx", "beginPublicationTx", "fn(tx)")
 	before(dolt+"store.go", "Commit", "beginPublicationTx", "DOLT_ADD")
 	before(dolt+"store.go", "CommitWithConfig", "lockPublication", "DOLT_COMMIT")
@@ -177,10 +201,14 @@ func TestPublicationParticipation(t *testing.T) {
 	before(dolt+"dependencies.go", "AddDependency", "lockPublication", "withRetryTx")
 	before(dolt+"dependencies.go", "RemoveDependency", "lockPublication", "tx, finish")
 	before(dolt+"federation.go", "publishFilteredBranch", "versioncontrolops.CheckoutBranch(ctx, conn, federationStagingBranch)", "conn.BeginTx")
-	before(dolt+"store.go", "runPullPublication", "lockPublicationOnDB", "pull(ctx)")
+	before(dolt+"store.go", "runPullPublication", "lockPublicationOnConn", "pull(ctx)")
 	before(dolt+"store.go", "pullFromRemote", "commitBeforePull", "isGitProtocolRemote")
-	before(dolt+"federation.go", "PullFrom", "commitBeforePull", "GetFederationPeer")
-	before(dolt+"store.go", "doltCLIPull", "lockPublication", "cmd.CombinedOutput")
+	before(dolt+"federation.go", "PullFrom", "commitBeforePull", "withPeerCredentials")
+	before(dolt+"store.go", "doltCLIPull", "withCLIPullPublication", "cmd.CombinedOutput")
+	before(dolt+"federation.go", "doltCLIPullFromPeer", "withCLIPullPublication", "cmd.CombinedOutput")
+	before(dolt+"store.go", "withCLIPullPublication", "sql.Open", "runCLIPullPublication")
+	before(dolt+"store.go", "runCLIPullPublication", "schema.AcquirePublicationLock", "return child(ctx)")
+	before(dolt+"credentials.go", "withPeerCredentials", "fn(creds)", "updatePeerLastSync")
 	before(dolt+"credentials.go", "ensureCredentialKey", "s.mu.Lock()", "lockPublication")
 	before(dolt+"store.go", "pullWithAutoResolve", "beginPublicationTx", "tx.ExecContext")
 	before(dolt+"federation.go", "pullPeerSQL", "beginPublicationTx", "DOLT_PULL")

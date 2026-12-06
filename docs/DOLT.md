@@ -540,15 +540,22 @@ publication. The wait is bounded (up to 30 seconds for ordinary managed
 writes); timeout fails the write before it begins. This is a cooperative
 fence: direct administrator SQL (including `bd sql`) and other writers that
 do not take the lock are not protected. Push and fetch transfer committed
-history without taking the fence. Pull takes the fence in two phases: first
-for the ordinary-pool pre-pull auto-commit, then for remote transfer and
-conflict resolution. Routing and credential lookup happen between phases
-with their ordinary connection timeouts; another writer may run between the
-phases. During a long pull, other writers wait and fail closed after their
-30-second lock wait (5 seconds for seat admission). CLI pulls use a
-context-bound child process, also killed on parent death on Linux. On
-platforms without a parent-death signal, if bd is killed abruptly during a
-CLI pull, the Dolt child can outlive the lock.
+history without taking the fence. All pull routes first fence the pre-pull
+auto-commit on the ordinary pool, then perform routing and credential
+lookup unfenced. SQL pulls take the fence on the long-timeout session for
+the transfer, its transaction and any in-transaction conflict resolution.
+Peer conflict inspection then uses the ordinary pool; the best-effort
+last-sync update takes its own fence on its own ordinary session. CLI pulls
+use a separate SQL connection (not a slot in the ordinary pool) to hold
+the fence during the context-bound child. The main CLI route charges the
+unfenced S3 lookup to its existing five-minute budget but excludes the
+holder acquisition wait; the peer route retains only the caller's
+deadline. If the holder's connection drops during the child, the fence
+lapses for the rest of that child run. Linux also kills the child on parent
+death; on other platforms, abrupt parent death can leave the child running
+after the fence is released. Other writers may run between fenced sections.
+The 30-second GET_LOCK bound (5 seconds for seat admission) does not include
+time waiting to obtain a pool connection.
 Filtered push uses an isolated temporary branch working set. GC, remote
 configuration, branch creation/deletion and clone into a new database do
 not publish the shared branch's staged rows. Embedded commands retain their
