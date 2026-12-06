@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `bd ready --parent` looks up descendants through dependency indexes and reuses the result for issues, wisps, and the text truncation count.
 - Count-only `bd show --json` batches exact local IDs. JSON dependency edges now have a deterministic order (type, then target ID).
 - `bd create --discovered-from <id>` records non-blocking provenance without making a child. Single-issue create now writes the issue and its requested relationships together.
+- `bd kv set`, `bd kv clear`, `bd remember`, and `bd forget` publish their own config changes immediately. They refuse pre-existing uncommitted config or unrelated staged changes instead of publishing them; use an explicit `bd dolt commit` to resolve those changes. `bd dolt commit` and `bd vc commit` now include config and report clean no-ops truthfully.
+- Managed Dolt SQL-server writers share a cooperative per-database publication lock with schema migrations and seat operations. The lock is taken before mutation and held through history publication; it does not protect against administrator SQL or other clients that do not acquire it. Embedded commands continue to use the exclusive process file lock.
 
 ## [1.0.5] - 2026-05-28
 

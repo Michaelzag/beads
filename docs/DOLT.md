@@ -526,6 +526,21 @@ bd --dolt-auto-commit off create "Issue 2"
 bd vc commit -m "Batch: created issues"
 ```
 
+KV and memory mutations (`bd kv set`, `bd kv clear`, `bd remember`, and
+`bd forget`) publish their own config change regardless of the auto-commit
+setting. They refuse pre-existing uncommitted config or unrelated staged
+changes rather than committing them. To publish pending changes intentionally,
+use `bd dolt commit` or `bd vc commit`; both report a clean no-op without
+creating a commit.
+
+Managed SQL-server writers take the same per-database named lock as schema
+migrations and seat publication before starting a write transaction, and hold
+it through Dolt history publication. The wait is bounded (up to 30 seconds for
+ordinary managed writes); timeout fails the write before it begins. This is a
+cooperative fence: direct administrator SQL and other writers that do not take
+the lock are not protected. Embedded commands retain their exclusive process
+file lock.
+
 ## Server Management (Orchestrator)
 
 The orchestrator provides integrated Dolt server management:

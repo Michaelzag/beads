@@ -135,22 +135,17 @@ Examples:
 
 		// We are explicitly creating a Dolt commit; avoid redundant auto-commit in PersistentPostRun.
 		commandDidExplicitDoltCommit = true
-		if err := store.Commit(ctx, vcCommitMessage); err != nil {
-			if isDoltNothingToCommit(err) {
-				if jsonOutput {
-					outputJSON(map[string]interface{}{"committed": false, "message": "nothing to commit"})
-				} else {
-					fmt.Println("Nothing to commit")
-				}
-				return
-			}
+		hash, err := store.CommitExplicit(ctx, vcCommitMessage)
+		if err != nil {
 			FatalErrorRespectJSON("failed to commit: %v", err)
 		}
-
-		// Get the new commit hash
-		hash, err := store.GetCurrentCommit(ctx)
-		if err != nil {
-			hash = "(unknown)"
+		if hash == "" {
+			if jsonOutput {
+				outputJSON(map[string]interface{}{"committed": false, "message": "nothing to commit"})
+			} else {
+				fmt.Println("Nothing to commit")
+			}
+			return
 		}
 
 		if jsonOutput {

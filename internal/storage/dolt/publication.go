@@ -1,0 +1,55 @@
+package dolt
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+
+	"github.com/steveyegge/beads/internal/storage/schema"
+)
+
+// publicationScope pins a session from before the first write transaction
+// until all of that operation's working-set and history transactions finish.
+// Nested helpers reuse the same connection, never re-acquire the named lock.
+type publicationScope struct {
+	store *DoltStore
+	conn  *sql.Conn
+}
+
+type publicationScopeKey struct{}
+
+func (s *DoltStore) lockPublication(ctx context.Context) (context.Context, func(), error) {
+	if scope, ok := ctx.Value(publicationScopeKey{}).(publicationScope); ok && scope.store == s {
+		return ctx, func() {}, nil
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return ctx, nil, fmt.Errorf("pin publication connection: %w", err)
+	}
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		_ = conn.Close()
+		return ctx, nil, err
+	}
+	return context.WithValue(ctx, publicationScopeKey{}, publicationScope{s, conn}), func() {
+		unlock()
+		_ = conn.Close()
+	}, nil
+}
+
+func (s *DoltStore) beginPublicationTx(ctx context.Context) (*sql.Tx, func(), error) {
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		unlock()
+		return nil, nil, err
+	}
+	return tx, func() {
+		_ = tx.Rollback()
+		unlock()
+	}, nil
+}

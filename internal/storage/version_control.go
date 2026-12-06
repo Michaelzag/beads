@@ -38,6 +38,10 @@ type VersionControl interface {
 	// Use after intentional config writes (bd init, bd config set, bd rename-prefix).
 	// GH#3216: bootstrap paths must use this to commit issue_prefix.
 	CommitWithConfig(ctx context.Context, message string) error
+	// PublishConfig publishes only the named KV mutation (nil deletes), or initializes issue_prefix.
+	PublishConfig(ctx context.Context, key string, value *string, message string) error
+	// CommitExplicit commits all pending changes, returning the actual commit hash or "" for a no-op.
+	CommitExplicit(ctx context.Context, message string) (string, error)
 	CommitPending(ctx context.Context, actor string) (bool, error)
 	CommitExists(ctx context.Context, commitHash string) (bool, error)
 	GetCurrentCommit(ctx context.Context) (string, error)

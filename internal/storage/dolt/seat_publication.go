@@ -27,8 +27,7 @@ func (s *DoltStore) withSeatPublicationTx(ctx context.Context, fn func(tx *sql.T
 		return fmt.Errorf("lock seat publication: %w", err)
 	}
 	defer func() {
-		// ReleaseMigrationLock discards the connection on failure. Do not
-		// turn a published result into a retry solely because of cleanup.
+		// Preserve the seat-operation lock refusal and cleanup contract.
 		_ = schema.ReleaseMigrationLock(conn, lockName)
 	}()
 

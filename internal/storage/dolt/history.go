@@ -186,5 +186,11 @@ type tableConflict struct {
 
 // ResolveConflicts resolves conflicts using the specified strategy
 func (s *DoltStore) ResolveConflicts(ctx context.Context, table string, strategy string) error {
-	return versioncontrolops.ResolveConflicts(ctx, s.db, table, strategy)
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
+	return versioncontrolops.ResolveConflicts(ctx, conn, table, strategy)
 }

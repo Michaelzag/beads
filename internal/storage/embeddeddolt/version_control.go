@@ -10,6 +10,7 @@ import (
 	"os"
 
 	"github.com/steveyegge/beads/internal/storage"
+	"github.com/steveyegge/beads/internal/storage/issueops"
 	"github.com/steveyegge/beads/internal/storage/versioncontrolops"
 )
 
@@ -52,6 +53,16 @@ func (s *EmbeddedDoltStore) Commit(ctx context.Context, message string) error {
 // so this is just an alias to satisfy the VersionControl interface (GH#3216).
 func (s *EmbeddedDoltStore) CommitWithConfig(ctx context.Context, message string) error {
 	return s.Commit(ctx, message)
+}
+
+func (s *EmbeddedDoltStore) CommitExplicit(ctx context.Context, message string) (string, error) {
+	var hash string
+	err := s.withConn(ctx, true, func(tx *sql.Tx) error {
+		var err error
+		hash, err = issueops.CommitAllInTx(ctx, tx, message, "")
+		return err
+	})
+	return hash, err
 }
 
 func (s *EmbeddedDoltStore) AddRemote(ctx context.Context, name, url string) error {

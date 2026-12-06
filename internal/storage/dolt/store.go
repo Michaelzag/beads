@@ -41,6 +41,7 @@ import (
 	"github.com/steveyegge/beads/internal/doltserver"
 	"github.com/steveyegge/beads/internal/storage"
 	"github.com/steveyegge/beads/internal/storage/doltutil"
+	"github.com/steveyegge/beads/internal/storage/issueops"
 	"github.com/steveyegge/beads/internal/storage/schema"
 	"github.com/steveyegge/beads/internal/storage/versioncontrolops"
 	"github.com/steveyegge/beads/internal/types"
@@ -640,10 +641,11 @@ func (s *DoltStore) withWriteTx(ctx context.Context, fn func(tx *sql.Tx) error) 
 	if s.closed.Load() {
 		return ErrStoreClosed
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, unlock, err := s.beginPublicationTx(ctx)
 	if err != nil {
 		return fmt.Errorf("begin write tx: %w", err)
 	}
+	defer unlock()
 	if err := fn(tx); err != nil {
 		return errors.Join(err, tx.Rollback())
 	}
@@ -668,10 +670,11 @@ func (s *DoltStore) execContext(ctx context.Context, query string, args ...any) 
 	)
 	var result sql.Result
 	err := s.withRetry(ctx, func() error {
-		tx, txErr := s.db.BeginTx(ctx, nil)
+		tx, unlock, txErr := s.beginPublicationTx(ctx)
 		if txErr != nil {
 			return txErr
 		}
+		defer unlock()
 		var execErr error
 		result, execErr = tx.ExecContext(ctx, query, args...)
 		if execErr != nil {
@@ -1275,7 +1278,22 @@ func (s *DoltStore) execWithLongTimeout(ctx context.Context, query string, args 
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	tx, err := db.BeginTx(ctx, nil)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	// Push and fetch transfer refs, not the local working/staged roots.
+	// A filtered federation push already holds the publication fence while
+	// its staging branch remains alive, so never reacquire it for push.
+	if strings.HasPrefix(query, "CALL DOLT_PULL(") {
+		unlock, err := schema.AcquirePublicationLock(ctx, conn)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -1640,6 +1658,11 @@ func (s *DoltStore) Flatten(ctx context.Context) error {
 		return fmt.Errorf("acquire connection for flatten: %w", err)
 	}
 	defer conn.Close()
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return versioncontrolops.Flatten(ctx, conn)
 }
 
@@ -1651,6 +1674,11 @@ func (s *DoltStore) Compact(ctx context.Context, initialHash, boundaryHash strin
 		return fmt.Errorf("acquire connection for compact: %w", err)
 	}
 	defer conn.Close()
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return versioncontrolops.Compact(ctx, conn, initialHash, boundaryHash, oldCommits, recentHashes)
 }
 
@@ -1683,11 +1711,11 @@ func (s *DoltStore) Commit(ctx context.Context, message string) (retErr error) {
 	)
 	defer func() { endSpan(span, retErr) }()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, unlock, err := s.beginPublicationTx(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin commit transaction: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer unlock()
 
 	// GH#2455: Stage all dirty tables EXCEPT config. Query dolt_status for
 	// dirty tables and stage each one individually, skipping config to avoid
@@ -1750,6 +1778,11 @@ func (s *DoltStore) CommitWithConfig(ctx context.Context, message string) error 
 		return fmt.Errorf("failed to acquire connection: %w", err)
 	}
 	defer conn.Close()
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	if _, err := conn.ExecContext(ctx, "CALL DOLT_COMMIT('-Am', ?, '--author', ?)", message, s.commitAuthorString()); err != nil {
 		if isDoltNothingToCommit(err) {
@@ -1760,15 +1793,25 @@ func (s *DoltStore) CommitWithConfig(ctx context.Context, message string) error 
 	return nil
 }
 
+func (s *DoltStore) CommitExplicit(ctx context.Context, message string) (string, error) {
+	var hash string
+	err := s.withRetryTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		hash, err = issueops.CommitAllInTx(ctx, tx, message, s.commitAuthorString())
+		return err
+	})
+	return hash, err
+}
+
 // doltAddAndCommit stages the specified tables and publishes them in one SQL
 // transaction. This avoids sweeping up unstaged changes to other tables
 // (GH#2455) or leaving staged changes behind if publication fails.
 func (s *DoltStore) doltAddAndCommit(ctx context.Context, tables []string, commitMsg string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, unlock, err := s.beginPublicationTx(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin commit transaction: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer unlock()
 
 	if err := s.doltAddAndCommitInTx(ctx, tx, tables, commitMsg); err != nil {
 		return err
@@ -2060,6 +2103,11 @@ func (s *DoltStore) doltCLIPull(ctx context.Context, remote string, creds *remot
 	if s.isS3Remote(ctx, remote) {
 		applyS3ChecksumEnvToCmd(cmd)
 	}
+	_, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("dolt pull failed: %s: %w", strings.TrimSpace(string(out)), err)
@@ -2270,7 +2318,17 @@ func (s *DoltStore) pullWithAutoResolve(ctx context.Context, query string, args 
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	tx, err := db.BeginTx(ctx, nil)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -2423,7 +2481,13 @@ func (s *DoltStore) Merge(ctx context.Context, branch string) (conflicts []stora
 	)
 	defer func() { endSpan(span, retErr) }()
 
-	conflicts, err := versioncontrolops.Merge(ctx, s.db, branch, s.commitAuthorString())
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
+	conflicts, err = versioncontrolops.Merge(ctx, conn, branch, s.commitAuthorString())
 	if len(conflicts) > 0 {
 		span.SetAttributes(attribute.Int("dolt.conflicts", len(conflicts)))
 	}

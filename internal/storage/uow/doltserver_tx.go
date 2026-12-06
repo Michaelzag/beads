@@ -9,8 +9,9 @@ import (
 )
 
 type doltServerTx struct {
-	conn *sql.Conn
-	done bool
+	conn   *sql.Conn
+	unlock func()
+	done   bool
 }
 
 var _ Tx = (*doltServerTx)(nil)
@@ -47,6 +48,9 @@ func (t *doltServerTx) RollbackUnlessCommitted(ctx context.Context) {
 
 func (t *doltServerTx) releaseConn() {
 	if t.conn != nil {
+		if t.unlock != nil {
+			t.unlock()
+		}
 		_ = t.conn.Close()
 		t.conn = nil
 	}
