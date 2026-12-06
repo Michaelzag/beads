@@ -26,8 +26,8 @@ func TestPublicationParticipation(t *testing.T) {
 		"internal/storage/dolt/federation.go:publishFilteredBranch":              "", // isolated temporary branch working set, see TestFilteredPushStagedMainIsolation
 		"internal/storage/dolt/issues.go:ReleaseClaimWithResult":                 "withRetryTx",
 		"internal/storage/dolt/store.go:Commit":                                  "beginPublicationTx",
-		"internal/storage/dolt/store.go:CommitWithConfig":                        "schema.AcquirePublicationLock",
-		"internal/storage/dolt/store.go:tryAutoResolveMetadataConflicts":         "", // mergeFetched owns the pin and lock
+		"internal/storage/dolt/store.go:CommitWithConfig":                        "lockPublication",
+		"internal/storage/dolt/store.go:tryAutoResolveMetadataConflicts":         "", // pullWithAutoResolve owns the pinned transaction
 		"internal/storage/embeddeddolt/close_claim.go:CloseClaim":                "",
 		"internal/storage/embeddeddolt/issues.go:ClaimAssignedIssue":             "",
 		"internal/storage/embeddeddolt/issues.go:ReleaseClaimWithResult":         "",
@@ -35,8 +35,12 @@ func TestPublicationParticipation(t *testing.T) {
 		"internal/storage/embeddeddolt/version_control.go:MergeWithStrategy":     "withPublicationDBConn",
 		"internal/storage/issueops/config_metadata.go:PublishConfigInTx":         "",
 		"internal/storage/issueops/config_metadata.go:CommitAllInTx":             "",
-		"internal/storage/embeddeddolt/version_control.go:pullOnConn":            "schema.AcquirePublicationLock",
-		"internal/storage/dolt/store.go:mergeFetched":                            "schema.AcquirePublicationLock",
+		"internal/storage/embeddeddolt/version_control.go:PullRemote":            "", // embedded exclusive flock
+		"internal/storage/embeddeddolt/version_control.go:PullFrom":              "", // embedded exclusive flock
+		"internal/storage/versioncontrolops/remotes.go:Pull":                     "", // only reached by embedded callers
+		"internal/storage/dolt/store.go:pullWithAutoResolve":                     "beginPublicationTx",
+		"internal/storage/dolt/federation.go:pullPeerSQL":                        "beginPublicationTx",
+		"internal/storage/dolt/store.go:pullFromRemote":                          "withPullPublication",
 		"internal/storage/schema/schema.go:unstagePreExistingTables":             "",
 		"internal/storage/versioncontrolops/branches.go:CheckoutBranch":          "",
 		"internal/storage/versioncontrolops/version_control.go:Merge":            "",
@@ -75,7 +79,9 @@ func TestPublicationParticipation(t *testing.T) {
 	inheritedMethods := map[string]string{
 		"internal/storage/dolt/ephemeral_routing.go:doltAddAndCommitInTx":       "private method; callers own the transaction",
 		"internal/storage/dolt/federation.go:publishFilteredBranch":             "temporary branch",
-		"internal/storage/dolt/store.go:tryAutoResolveMetadataConflicts":        "private method; mergeFetched owns the lock",
+		"internal/storage/dolt/store.go:tryAutoResolveMetadataConflicts":        "private method; pullWithAutoResolve owns the transaction",
+		"internal/storage/embeddeddolt/version_control.go:PullRemote":           "embedded exclusive flock",
+		"internal/storage/embeddeddolt/version_control.go:PullFrom":             "embedded exclusive flock",
 		"internal/storage/embeddeddolt/close_claim.go:CloseClaim":               "reached through the storage interface; covered by the runtime concurrency matrix",
 		"internal/storage/embeddeddolt/issues.go:ClaimAssignedIssue":            "reached through the storage interface; covered by the runtime concurrency matrix",
 		"internal/storage/embeddeddolt/issues.go:ReleaseClaimWithResult":        "reached through the storage interface; covered by the runtime concurrency matrix",
@@ -96,7 +102,6 @@ func TestPublicationParticipation(t *testing.T) {
 		"internal/storage/dolt/federation.go:PullFrom":                 "transfer",
 		"internal/storage/dolt/federation.go:Fetch":                    "transfer",
 		"internal/storage/dolt/store.go:pushToRemote":                  "transfer",
-		"internal/storage/dolt/store.go:pullFromRemote":                "transfer",
 		"internal/storage/dolt/store.go:AddRemote":                     "refs",
 		"internal/storage/embeddeddolt/version_control.go:AddRemote":   "refs",
 		"internal/storage/issueops/federation.go:AddRemoteIfNotExists": "refs",
@@ -109,7 +114,6 @@ func TestPublicationParticipation(t *testing.T) {
 		"internal/storage/versioncontrolops/remotes.go:ForcePush":      "transfer",
 		"internal/storage/versioncontrolops/gc.go:DoltGC":              "maintenance",
 		"internal/storage/versioncontrolops/clone.go:DoltClone":        "new-database",
-		"internal/storage/versioncontrolops/remotes.go:Pull":           "unreachable",
 	}
 	files := make(map[string]string)
 	parsed := make(map[string]*ast.File)
@@ -160,10 +164,12 @@ func TestPublicationParticipation(t *testing.T) {
 	}
 	const dolt = "internal/storage/dolt/"
 	before(dolt+"publication.go", "beginPublicationTx", "lockPublication", "conn.BeginTx")
-	before(dolt+"publication.go", "lockPublication", "schema.AcquirePublicationLock", "context.WithValue")
+	before(dolt+"publication.go", "lockPublicationOnDB", "schema.AcquirePublicationLock", "context.WithValue")
 	before(dolt+"store.go", "withWriteTx", "beginPublicationTx", "fn(tx)")
 	before(dolt+"store.go", "Commit", "beginPublicationTx", "DOLT_ADD")
-	before(dolt+"store.go", "CommitWithConfig", "schema.AcquirePublicationLock", "DOLT_COMMIT")
+	before(dolt+"store.go", "CommitWithConfig", "lockPublication", "DOLT_COMMIT")
+	before(dolt+"store.go", "CommitPending", "lockPublication", "conn.QueryRowContext")
+	before(dolt+"store.go", "CommitPending", "lockPublication", "buildBatchCommitMessage")
 	before(dolt+"transaction.go", "runDoltTransaction", "schema.AcquirePublicationLock", "conn.BeginTx")
 	before(dolt+"seat_publication.go", "withSeatPublicationTx", "schema.AcquireMigrationLock", "conn.BeginTx")
 	before(dolt+"issues.go", "CreateIssue", "lockPublication", "withRetryTx")
@@ -171,8 +177,10 @@ func TestPublicationParticipation(t *testing.T) {
 	before(dolt+"dependencies.go", "AddDependency", "lockPublication", "withRetryTx")
 	before(dolt+"dependencies.go", "RemoveDependency", "lockPublication", "tx, finish")
 	before(dolt+"federation.go", "publishFilteredBranch", "versioncontrolops.CheckoutBranch(ctx, conn, federationStagingBranch)", "conn.BeginTx")
-	before(dolt+"store.go", "mergeFetched", "schema.AcquirePublicationLock", "conn.BeginTx")
-	before("internal/storage/embeddeddolt/version_control.go", "pullOnConn", "schema.AcquirePublicationLock", "DOLT_MERGE")
+	before(dolt+"store.go", "runPullPublication", "lockPublicationOnDB", "commitBeforePull")
+	before(dolt+"store.go", "runPullPublication", "commitBeforePull", "pull(ctx)")
+	before(dolt+"store.go", "pullWithAutoResolve", "beginPublicationTx", "tx.ExecContext")
+	before(dolt+"federation.go", "pullPeerSQL", "beginPublicationTx", "DOLT_PULL")
 	before(dolt+"store.go", "CommitExplicit", "withRetryTx", "issueops.CommitAllInTx")
 	before(dolt+"config.go", "PublishConfig", "withRetryTx", "issueops.PublishConfigInTx")
 	before(dolt+"store.go", "doltAddAndCommit", "beginPublicationTx", "s.doltAddAndCommitInTx")

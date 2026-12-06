@@ -1763,16 +1763,12 @@ func (s *DoltStore) Commit(ctx context.Context, message string) (retErr error) {
 // (e.g., CommitPending after 'bd config set', 'bd init', or 'bd rename-prefix').
 // GH#2455: Commit() excludes config to prevent sweeping up stale changes.
 func (s *DoltStore) CommitWithConfig(ctx context.Context, message string) error {
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to acquire connection: %w", err)
-	}
-	defer conn.Close()
-	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	ctx, unlock, err := s.lockPublication(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
 
 	if _, err := conn.ExecContext(ctx, "CALL DOLT_COMMIT('-Am', ?, '--author', ?)", message, s.commitAuthorString()); err != nil {
 		if isDoltNothingToCommit(err) {
@@ -1820,10 +1816,16 @@ func (s *DoltStore) doltAddAndCommit(ctx context.Context, tables []string, commi
 // This is the primary commit mechanism for batch mode, where multiple bd commands
 // accumulate changes in the working set before committing at a logical boundary.
 func (s *DoltStore) CommitPending(ctx context.Context, actor string) (bool, error) {
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
 	// Check if there are any committable changes (excluding dolt_ignore'd tables
 	// like wisp tables, which appear in dolt_status but can't be staged).
 	var count int
-	err := s.db.QueryRowContext(ctx, `
+	err = conn.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM dolt_status s
 		WHERE NOT EXISTS (
 			SELECT 1 FROM dolt_ignore di
@@ -1858,13 +1860,17 @@ func (s *DoltStore) CommitPending(ctx context.Context, actor string) (bool, erro
 // It reports issue-level create/update/delete counts and lists any other
 // tables (labels, comments, events, etc.) that have uncommitted changes.
 func (s *DoltStore) buildBatchCommitMessage(ctx context.Context, actor string) string {
+	var db versioncontrolops.DBConn = s.db
+	if scope, ok := ctx.Value(publicationScopeKey{}).(publicationScope); ok && scope.store == s {
+		db = scope.conn
+	}
 	if actor == "" {
 		actor = s.committerName
 	}
 
 	// Count issue-level changes by diff type
 	var added, modified, removed int
-	rows, err := s.db.QueryContext(ctx, `
+	rows, err := db.QueryContext(ctx, `
 		SELECT diff_type, COUNT(*) as cnt
 		FROM dolt_diff('HEAD', 'WORKING', 'issues')
 		GROUP BY diff_type
@@ -1895,7 +1901,7 @@ func (s *DoltStore) buildBatchCommitMessage(ctx context.Context, actor string) s
 	// This surfaces label, comment, event, and dependency changes that
 	// would otherwise produce a generic fallback message.
 	var otherTables []string
-	statusRows, statusErr := s.db.QueryContext(ctx, `
+	statusRows, statusErr := db.QueryContext(ctx, `
 		SELECT table_name FROM dolt_status s
 		WHERE table_name != 'issues'
 		AND NOT EXISTS (
@@ -2078,21 +2084,34 @@ func (s *DoltStore) doltCLIPush(ctx context.Context, remote string, force bool, 
 	return nil
 }
 
-// doltCLIPull transfers using the CLI credentials, then merges locally in SQL.
+// doltCLIPull prefetches outside the fence, then runs the original CLI pull
+// while its parent holds the publication lock.
 func (s *DoltStore) doltCLIPull(ctx context.Context, remote string, creds *remoteCredentials) error {
-	ctx, cancel := context.WithTimeout(ctx, cliExecTimeout)
+	isS3 := s.isS3Remote(ctx, remote)
+	fetchCtx, cancel := context.WithTimeout(ctx, cliExecTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "dolt", "fetch", remote, s.branch) // #nosec G204 -- fixed command
-	cmd.Dir = s.CLIDir()
-	creds.applyToCmd(cmd)
-	if s.isS3Remote(ctx, remote) {
-		applyS3ChecksumEnvToCmd(cmd)
+	fetch := exec.CommandContext(fetchCtx, "dolt", "fetch", remote, s.branch) // #nosec G204 -- fixed command
+	fetch.Dir = s.CLIDir()
+	creds.applyToCmd(fetch)
+	if isS3 {
+		applyS3ChecksumEnvToCmd(fetch)
 	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("dolt pull failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return s.mergeFetched(ctx, remote+"/"+s.branch, false, true, nil)
+	// Prefetch is advisory: the actual pull must report its original error.
+	_, _ = fetch.CombinedOutput()
+	return s.withPullPublication(ctx, func(ctx context.Context) error {
+		cmd := exec.CommandContext(ctx, "dolt", "pull", remote, s.branch) // #nosec G204 -- fixed command
+		cmd.Dir = s.CLIDir()
+		creds.applyToCmd(cmd)
+		if isS3 {
+			applyS3ChecksumEnvToCmd(cmd)
+		}
+		bindPullChild(cmd)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("dolt pull failed: %s: %w", strings.TrimSpace(string(out)), err)
+		}
+		return nil
+	})
 }
 
 // Push pushes commits to the remote.
@@ -2192,7 +2211,7 @@ func (s *DoltStore) pushToRemote(ctx context.Context, remote string, force bool)
 
 // Pull pulls changes from the remote.
 // Passes branch explicitly to avoid "did not specify a branch" errors.
-// CLI and SQL routes fetch without the fence, then merge the tracking branch locally.
+// CLI and SQL routes prefetch without the fence, then execute the original pull.
 //
 // If the pull results in merge conflicts on the metadata table only (e.g., from
 // stale dolt_auto_push_* rows on multi-machine setups), the conflicts are
@@ -2221,33 +2240,29 @@ func (s *DoltStore) pullFromRemote(ctx context.Context, remote string) (retErr e
 	)
 	defer func() { endSpan(span, retErr) }()
 
-	// Preserve the pre-transfer commit even when fetching fails.
-	if err := s.commitBeforePull(ctx); err != nil {
-		return err
-	}
 	creds := s.credentialsForRemote(remote)
 	if s.isGitProtocolRemote(ctx, remote) || s.shouldUseCLIForCredentials(ctx, remote, creds) || s.shouldUseCLIForCloudAuth(remote) {
 		return s.doltCLIPull(ctx, remote, creds)
 	}
 	if s.remoteUser != "" && remote == s.remote {
 		return withRemoteOperationEnv(creds, s.isS3Remote(ctx, remote), func() error {
-			if err := s.execWithLongTimeout(ctx, "CALL DOLT_FETCH('--user', ?, ?, ?)", s.remoteUser, remote, s.branch); err != nil {
-				return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
-			}
-			if err := s.mergeFetched(ctx, remote+"/"+s.branch, true, false, nil); err != nil {
+			_ = s.execWithLongTimeout(ctx, "CALL DOLT_FETCH('--user', ?, ?, ?)", s.remoteUser, remote, s.branch)
+			return s.withPullPublication(ctx, func(ctx context.Context) error {
+				if err := s.pullWithAutoResolve(ctx, "CALL DOLT_PULL('--user', ?, ?, ?)", s.remoteUser, remote, s.branch); err != nil {
+					return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
+				}
+				return nil
+			})
+		})
+	}
+	return withRemoteOperationEnv(nil, s.isS3Remote(ctx, remote), func() error {
+		_ = s.execWithLongTimeout(ctx, "CALL DOLT_FETCH(?, ?)", remote, s.branch)
+		return s.withPullPublication(ctx, func(ctx context.Context) error {
+			if err := s.pullWithAutoResolve(ctx, "CALL DOLT_PULL(?, ?)", remote, s.branch); err != nil {
 				return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
 			}
 			return nil
 		})
-	}
-	return withRemoteOperationEnv(nil, s.isS3Remote(ctx, remote), func() error {
-		if err := s.execWithLongTimeout(ctx, "CALL DOLT_FETCH(?, ?)", remote, s.branch); err != nil {
-			return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
-		}
-		if err := s.mergeFetched(ctx, remote+"/"+s.branch, true, false, nil); err != nil {
-			return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
-		}
-		return nil
 	})
 }
 
@@ -2260,10 +2275,9 @@ func (s *DoltStore) commitBeforePull(ctx context.Context) error {
 	return nil
 }
 
-// mergeFetched applies the already fetched tracking ref under one pinned fence.
-// SQL pull auto-resolves metadata-only conflicts; CLI pull leaves conflicts
-// visible for manual resolution, as before.
-func (s *DoltStore) mergeFetched(ctx context.Context, trackingRef string, autoResolve, leaveConflicts bool, peerConflicts *[]storage.Conflict) error {
+// withPullPublication pins the long-timeout connection before the pre-pull
+// auto-commit and keeps it through the original pull and conflict resolution.
+func (s *DoltStore) withPullPublication(ctx context.Context, pull func(context.Context) error) error {
 	cfg, err := mysql.ParseDSN(s.connStr)
 	if err != nil {
 		return fmt.Errorf("failed to parse DSN for long-timeout connection: %w", err)
@@ -2275,83 +2289,59 @@ func (s *DoltStore) mergeFetched(ctx context.Context, trackingRef string, autoRe
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	return s.runPullPublication(ctx, db, pull)
+}
+
+func (s *DoltStore) runPullPublication(ctx context.Context, db *sql.DB, pull func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, cliExecTimeout)
+	defer cancel()
+	ctx, unlock, err := s.lockPublicationOnDB(ctx, db)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	tx, err := conn.BeginTx(ctx, nil)
+	if err := s.commitBeforePull(ctx); err != nil {
+		return err
+	}
+	return pull(ctx)
+}
+
+// pullWithAutoResolve preserves the original DOLT_PULL refusal, merge message,
+// tracking fallback and metadata-only resolution on the fenced session.
+func (s *DoltStore) pullWithAutoResolve(ctx context.Context, query string, args ...any) error {
+	tx, finish, err := s.beginPublicationTx(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
+	defer finish()
 
-	// Allow commits with conflicts so we can inspect and resolve them.
-	if autoResolve || leaveConflicts {
-		if _, err := tx.ExecContext(ctx, "SET @@dolt_allow_commit_conflicts = 1"); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("failed to set dolt_allow_commit_conflicts: %w", err)
+	if _, err := tx.ExecContext(ctx, "SET @@dolt_allow_commit_conflicts = 1"); err != nil {
+		return fmt.Errorf("failed to set dolt_allow_commit_conflicts: %w", err)
+	}
+	_, pullErr := tx.ExecContext(ctx, query, args...)
+
+	// GH#3144: Only use FETCH/MERGE if tracking is missing, exactly as before.
+	if pullErr != nil && isBranchTrackingError(pullErr) {
+		if _, err := tx.ExecContext(ctx, "CALL DOLT_FETCH(?, ?)", s.remote, s.branch); err != nil {
+			return fmt.Errorf("fetch from %s/%s: %w", s.remote, s.branch, err)
 		}
+		_, mergeErr := tx.ExecContext(ctx, "CALL DOLT_MERGE(?)", s.remote+"/"+s.branch)
+		if mergeErr != nil && strings.Contains(mergeErr.Error(), "up to date") {
+			mergeErr = nil
+		}
+		pullErr = mergeErr
 	}
 
-	_, pullErr := tx.ExecContext(ctx, "CALL DOLT_MERGE(?)", trackingRef)
-	if pullErr != nil && strings.Contains(pullErr.Error(), "up to date") {
-		pullErr = nil
-	}
-	if !autoResolve {
-		if leaveConflicts {
-			conflicts, err := versioncontrolops.GetConflicts(ctx, tx)
-			if err != nil {
-				_ = tx.Rollback()
-				return err
-			}
-			if len(conflicts) > 0 {
-				if err := tx.Commit(); err != nil {
-					return err
-				}
-				if peerConflicts != nil {
-					*peerConflicts = conflicts
-					return nil
-				}
-				return fmt.Errorf("merge conflicts require resolution")
-			}
-		}
-		if pullErr == nil {
-			pullErr = tx.Commit()
-		} else {
-			_ = tx.Rollback()
-		}
-		if pullErr != nil && peerConflicts != nil {
-			conflicts, err := versioncontrolops.GetConflicts(ctx, conn)
-			if err == nil && len(conflicts) > 0 {
-				*peerConflicts = conflicts
-				return nil
-			}
-		}
-		return pullErr
-	}
-
-	// Check for merge conflicts regardless of whether DOLT_PULL errored.
-	// Some Dolt versions error on conflicts, others leave them in the working set.
 	resolved, resolveErr := s.tryAutoResolveMetadataConflicts(ctx, tx)
 	if resolveErr != nil {
-		_ = tx.Rollback()
 		if pullErr != nil {
 			return pullErr
 		}
 		return resolveErr
 	}
-
 	if pullErr != nil && !resolved {
-		// Pull failed for a non-conflict reason, or conflicts include non-metadata tables.
-		_ = tx.Rollback()
 		return pullErr
 	}
-
 	return tx.Commit()
 }
 

@@ -534,16 +534,23 @@ use `bd dolt commit` or `bd vc commit`; both report a clean no-op without
 creating a commit.
 
 Managed SQL-server writers take the same per-database named lock as schema
-migrations and seat publication before starting a write transaction, and hold
-it through Dolt history publication. The wait is bounded (up to 30 seconds for
-ordinary managed writes); timeout fails the write before it begins. This is a
-cooperative fence: direct administrator SQL (including `bd sql`) and other
-writers that do not take the lock are not protected. Push and fetch transfer
-committed history without taking the fence; pull fetches first, then fences
-the local merge and resolution. Filtered push uses an isolated temporary
-branch working set. GC, remote configuration, branch creation/deletion and
-clone into a new database do not publish the shared branch's staged rows.
-Embedded commands retain their exclusive process file lock.
+migrations and seat publication before mutating or snapshotting the shared
+branch's working set, staged root or HEAD, and hold it through Dolt history
+publication. The wait is bounded (up to 30 seconds for ordinary managed
+writes); timeout fails the write before it begins. This is a cooperative
+fence: direct administrator SQL (including `bd sql`) and other writers that
+do not take the lock are not protected. Push and fetch transfer committed
+history without taking the fence. Pull first prefetches without the lock,
+then holds it across the pre-pull auto-commit, original pull and conflict
+resolution. The fenced pull renegotiates refs with the remote; if the remote
+advances or stalls between the two transfers, the hold can lengthen up to
+the five-minute pull timeout, and other writers fail closed after their
+30-second lock wait. CLI pulls use a context-bound child process, also killed
+on parent death on Linux; other platforms rely on context cancellation.
+Filtered push uses an isolated temporary branch working set. GC, remote
+configuration, branch creation/deletion and clone into a new database do
+not publish the shared branch's staged rows. Embedded commands retain their
+exclusive process file lock.
 
 ## Server Management (Orchestrator)
 

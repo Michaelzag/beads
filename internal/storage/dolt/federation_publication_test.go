@@ -118,7 +118,11 @@ func TestPeerPullUsesTrackedBranch(t *testing.T) {
 	require.NoError(t, s.AddFederationPeer(ctx, &storage.FederationPeer{
 		Name: "peer-proof", RemoteURL: "file:///tmp/beads-peer-proof-" + s.database,
 	}))
-	_, err := s.db.ExecContext(ctx, "CALL DOLT_PUSH('-u', 'peer-proof', 'main:upstream')")
+	// The base DOLT_PULL refuses dirty config. Commit setup before branching
+	// so this test isolates upstream selection rather than cleanliness.
+	_, err := s.CommitExplicit(ctx, "fixture setup")
+	require.NoError(t, err)
+	_, err = s.db.ExecContext(ctx, "CALL DOLT_PUSH('-u', 'peer-proof', 'main:upstream')")
 	require.NoError(t, err)
 
 	// Simulate a peer publishing a new commit to the upstream branch.

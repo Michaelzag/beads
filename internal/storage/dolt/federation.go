@@ -2,7 +2,6 @@ package dolt
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
@@ -54,41 +53,58 @@ func (s *DoltStore) pushRefToPeer(ctx context.Context, peer string, refspec stri
 
 // PullFrom pulls changes from a specific peer remote.
 // If credentials are stored for this peer, they are used automatically.
-// Transfers run before the local merge takes the publication fence.
+// Prefetch outside the publication fence, then execute the original pull.
 // Returns any merge conflicts if present.
 func (s *DoltStore) PullFrom(ctx context.Context, peer string) ([]storage.Conflict, error) {
-	if err := s.commitBeforePull(ctx); err != nil {
-		return nil, err
-	}
 	var conflicts []storage.Conflict
 	gitProtocol := s.isPeerGitProtocolRemote(ctx, peer)
 	err := s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
-		if gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
-			if err := s.doltCLIFetchFromPeer(ctx, peer, creds, s.branch); err != nil {
-				return err
+		// Preserve the original pull error and conflict reporting, not a
+		// prefetch error. The peer SQL route follows the upstream branch.
+		cli := gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds)
+		pull := func(ctx context.Context) error {
+			var pullErr error
+			if cli {
+				pullErr = s.doltCLIPullFromPeer(ctx, peer, creds)
+			} else {
+				pullErr = s.pullPeerSQL(ctx, peer)
 			}
-			return s.mergeFetched(ctx, peer+"/"+s.branch, false, true, &conflicts)
-		}
-		return withEnvCredentials(creds, func() error {
-			// The base one-argument DOLT_PULL uses the current branch's
-			// upstream branch name, not necessarily the local branch name.
-			var tracked sql.NullString
-			if err := s.db.QueryRowContext(ctx, "SELECT branch FROM dolt_branches WHERE name = ACTIVE_BRANCH()").Scan(&tracked); err != nil {
-				return fmt.Errorf("failed to read upstream branch for peer %s: %w", peer, err)
-			}
-			if !tracked.Valid || tracked.String == "" {
-				return fmt.Errorf("failed to pull from peer %s: did not specify a branch and no upstream branch is configured", peer)
-			}
-			if err := s.execWithLongTimeout(ctx, "CALL DOLT_FETCH(?)", peer); err != nil {
-				return fmt.Errorf("failed to pull from peer %s: %w", peer, err)
-			}
-			if err := s.mergeFetched(ctx, peer+"/"+tracked.String, false, false, &conflicts); err != nil {
-				return fmt.Errorf("failed to pull from peer %s: %w", peer, err)
+			if pullErr != nil {
+				conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
+				if c, err := versioncontrolops.GetConflicts(ctx, conn); err == nil && len(c) > 0 {
+					conflicts = c
+					return nil
+				}
+				return fmt.Errorf("failed to pull from peer %s: %w", peer, pullErr)
 			}
 			return nil
+		}
+		if cli {
+			fetchCtx, cancel := context.WithTimeout(ctx, cliExecTimeout)
+			defer cancel()
+			_ = s.doltCLIFetchFromPeer(fetchCtx, peer, creds)
+			return s.withPullPublication(ctx, pull)
+		}
+		return withEnvCredentials(creds, func() error {
+			_ = s.execWithLongTimeout(ctx, "CALL DOLT_FETCH(?)", peer)
+			return s.withPullPublication(ctx, pull)
 		})
 	})
 	return conflicts, err
+}
+
+// pullPeerSQL retains execWithLongTimeout's transaction semantics, but uses
+// the session already pinned by the pull publication scope.
+func (s *DoltStore) pullPeerSQL(ctx context.Context, peer string) error {
+	tx, finish, err := s.beginPublicationTx(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin transaction: %w", err)
+	}
+	defer finish()
+	if _, err := tx.ExecContext(ctx, "CALL DOLT_PULL(?)", peer); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Fetch fetches refs from a peer without merging.
@@ -507,9 +523,20 @@ func (s *DoltStore) doltCLIPushRefToPeer(ctx context.Context, peer string, refsp
 	return nil
 }
 
-func (s *DoltStore) doltCLIFetchFromPeer(ctx context.Context, peer string, creds *remoteCredentials, branches ...string) error {
-	args := append([]string{"fetch", peer}, branches...)
-	cmd := exec.CommandContext(ctx, "dolt", args...) // #nosec G204 -- fixed command with validated peer and branch
+func (s *DoltStore) doltCLIPullFromPeer(ctx context.Context, peer string, creds *remoteCredentials) error {
+	cmd := exec.CommandContext(ctx, "dolt", "pull", peer, s.branch) // #nosec G204 -- fixed command with validated peer/branch
+	cmd.Dir = s.CLIDir()
+	creds.applyToCmd(cmd)
+	bindPullChild(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("failed to pull from peer %s: %s: %w", peer, strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+func (s *DoltStore) doltCLIFetchFromPeer(ctx context.Context, peer string, creds *remoteCredentials) error {
+	cmd := exec.CommandContext(ctx, "dolt", "fetch", peer) // #nosec G204 -- fixed command with validated peer
 	cmd.Dir = s.CLIDir()
 	creds.applyToCmd(cmd)
 	out, err := cmd.CombinedOutput()

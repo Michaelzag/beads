@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/steveyegge/beads/internal/storage"
 	"github.com/steveyegge/beads/internal/storage/issueops"
@@ -291,7 +290,7 @@ func (s *EmbeddedDoltStore) PushRemote(ctx context.Context, remote string, force
 
 func (s *EmbeddedDoltStore) PullRemote(ctx context.Context, remote string) error {
 	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
-		return s.pullOnConn(ctx, db, remote, nil)
+		return versioncontrolops.Pull(ctx, db, remote, s.branch, remoteAuthUser())
 	})
 }
 
@@ -316,39 +315,18 @@ func (s *EmbeddedDoltStore) PullFrom(ctx context.Context, peer string) ([]storag
 
 	var conflicts []storage.Conflict
 	err := s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
-		return s.pullOnConn(ctx, db, peer, &conflicts)
+		if pullErr := versioncontrolops.Pull(ctx, db, peer, s.branch, remoteAuthUser()); pullErr != nil {
+			// Check if the error is due to merge conflicts.
+			c, conflictErr := versioncontrolops.GetConflicts(ctx, db)
+			if conflictErr == nil && len(c) > 0 {
+				conflicts = c
+				return nil
+			}
+			return fmt.Errorf("pull from %s: %w", peer, pullErr)
+		}
+		return nil
 	})
 	return conflicts, err
-}
-
-// pullOnConn performs network transfer before fencing the local merge.
-func (s *EmbeddedDoltStore) pullOnConn(ctx context.Context, db versioncontrolops.DBConn, remote string, conflicts *[]storage.Conflict) error {
-	var err error
-	if user := remoteAuthUser(); user != "" {
-		_, err = db.ExecContext(ctx, "CALL DOLT_FETCH('--user', ?, ?, ?)", user, remote, s.branch)
-	} else {
-		_, err = db.ExecContext(ctx, "CALL DOLT_FETCH(?, ?)", remote, s.branch)
-	}
-	if err != nil {
-		return fmt.Errorf("fetch from %s/%s: %w", remote, s.branch, err)
-	}
-	unlock, err := schema.AcquirePublicationLock(ctx, db.(*sql.Conn))
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	trackingRef := remote + "/" + s.branch
-	_, err = db.ExecContext(ctx, "CALL DOLT_MERGE(?)", trackingRef)
-	if err == nil || strings.Contains(err.Error(), "up to date") {
-		return nil
-	}
-	if conflicts != nil {
-		if c, conflictErr := versioncontrolops.GetConflicts(ctx, db); conflictErr == nil && len(c) > 0 {
-			*conflicts = c
-			return nil
-		}
-	}
-	return fmt.Errorf("merge %s: %w", trackingRef, err)
 }
 
 // ---------------------------------------------------------------------------

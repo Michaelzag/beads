@@ -23,7 +23,12 @@ func (s *DoltStore) lockPublication(ctx context.Context) (context.Context, func(
 	if scope, ok := ctx.Value(publicationScopeKey{}).(publicationScope); ok && scope.store == s {
 		return ctx, func() {}, nil
 	}
-	conn, err := s.db.Conn(ctx)
+	return s.lockPublicationOnDB(ctx, s.db)
+}
+
+// lockPublicationOnDB also supports the one-shot long-timeout pull pool.
+func (s *DoltStore) lockPublicationOnDB(ctx context.Context, db *sql.DB) (context.Context, func(), error) {
+	conn, err := db.Conn(ctx)
 	if err != nil {
 		return ctx, nil, fmt.Errorf("pin publication connection: %w", err)
 	}
