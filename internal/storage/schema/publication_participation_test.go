@@ -24,7 +24,7 @@ func TestPublicationParticipation(t *testing.T) {
 		"internal/doltserver/doltserver.go:flushDatabase":                 "schema.AcquirePublicationLock",
 		"internal/storage/dolt/close_claim.go:CloseClaim":                 "withSeatPublicationTx",
 		"internal/storage/dolt/ephemeral_routing.go:doltAddAndCommitInTx": "", // only called inside fenced transactions
-		"internal/storage/dolt/federation.go:filteredPushToPeer":          "schema.AcquirePublicationLock",
+		"internal/storage/dolt/federation.go:publishFilteredBranch":       "schema.AcquirePublicationLock",
 		"internal/storage/dolt/issues.go:ReleaseClaimWithResult":          "withRetryTx",
 		"internal/storage/dolt/store.go:Commit":                           "beginPublicationTx",
 		"internal/storage/dolt/store.go:CommitWithConfig":                 "schema.AcquirePublicationLock",
@@ -121,7 +121,7 @@ func TestPublicationParticipation(t *testing.T) {
 	before(dolt+"issues.go", "CreateIssuesWithFullOptions", "lockPublication", "withRetryTx")
 	before(dolt+"dependencies.go", "AddDependency", "lockPublication", "withRetryTx")
 	before(dolt+"dependencies.go", "RemoveDependency", "lockPublication", "tx, finish")
-	before(dolt+"federation.go", "filteredPushToPeer", "schema.AcquirePublicationLock", "conn.BeginTx")
+	before(dolt+"federation.go", "publishFilteredBranch", "schema.AcquirePublicationLock", "conn.BeginTx")
 	before(dolt+"store.go", "pullWithAutoResolve", "schema.AcquirePublicationLock", "conn.BeginTx")
 	before(dolt+"store.go", "CommitExplicit", "withRetryTx", "issueops.CommitAllInTx")
 	before(dolt+"config.go", "PublishConfig", "withRetryTx", "issueops.PublishConfigInTx")

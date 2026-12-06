@@ -300,48 +300,11 @@ func (s *DoltStore) Sync(ctx context.Context, peer string, strategy string) (*Sy
 	}
 	result.Fetched = true
 
-	// Step 2: Get status before merge
-	beforeCommit, _ := s.GetCurrentCommit(ctx) // Best effort: empty commit hash means diff won't be logged
-
-	// Step 3: Merge peer's branch
-	remoteBranch := fmt.Sprintf("%s/%s", peer, s.branch)
-	conflicts, err := s.Merge(ctx, remoteBranch)
-	if err != nil {
-		result.Error = fmt.Errorf("merge failed: %w", err)
-		return result, result.Error
-	}
-
-	// Step 4: Handle conflicts if any
-	if len(conflicts) > 0 {
-		result.Conflicts = conflicts
-
-		if strategy == "" {
-			// No strategy specified, leave conflicts for manual resolution
-			result.Error = fmt.Errorf("merge conflicts require resolution (use --strategy ours|theirs)")
-			return result, result.Error
-		}
-
-		// Auto-resolve using strategy
-		for _, c := range conflicts {
-			if err := s.ResolveConflicts(ctx, c.Field, strategy); err != nil {
-				result.Error = fmt.Errorf("conflict resolution failed for %s: %w", c.Field, err)
-				return result, result.Error
-			}
-		}
-		result.ConflictsResolved = true
-
-		// Commit the resolution
-		if err := s.Commit(ctx, fmt.Sprintf("Resolve conflicts from %s using %s strategy", peer, strategy)); err != nil {
-			result.Error = fmt.Errorf("failed to commit conflict resolution: %w", err)
-			return result, result.Error
-		}
-	}
-	result.Merged = true
-
-	// Count pulled commits
-	afterCommit, _ := s.GetCurrentCommit(ctx) // Best effort: empty commit hash means diff won't be logged
-	if beforeCommit != afterCommit {
-		result.PulledCommits = 1 // Simplified - could count actual commits
+	// Merge, resolve and publish on one pinned session. Release before
+	// network push routing (which may itself need the store pool).
+	if err := s.syncMerge(ctx, peer, strategy, result); err != nil {
+		result.Error = err
+		return result, err
 	}
 
 	// Step 5: Push our changes to peer, filtering excluded types.
@@ -360,6 +323,43 @@ func (s *DoltStore) Sync(ctx context.Context, peer string, strategy string) (*Sy
 	return result, nil
 }
 
+func (s *DoltStore) syncMerge(ctx context.Context, peer, strategy string, result *SyncResult) error {
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
+	var beforeCommit, afterCommit string
+	_ = conn.QueryRowContext(ctx, "SELECT DOLT_HASHOF('HEAD')").Scan(&beforeCommit)
+	remoteBranch := fmt.Sprintf("%s/%s", peer, s.branch)
+	conflicts, err := s.Merge(ctx, remoteBranch)
+	if err != nil {
+		return fmt.Errorf("merge failed: %w", err)
+	}
+	if len(conflicts) > 0 {
+		result.Conflicts = conflicts
+		if strategy == "" {
+			return fmt.Errorf("merge conflicts require resolution (use --strategy ours|theirs)")
+		}
+		for _, c := range conflicts {
+			if err := s.ResolveConflicts(ctx, c.Field, strategy); err != nil {
+				return fmt.Errorf("conflict resolution failed for %s: %w", c.Field, err)
+			}
+		}
+		if err := s.Commit(ctx, fmt.Sprintf("Resolve conflicts from %s using %s strategy", peer, strategy)); err != nil {
+			return fmt.Errorf("failed to commit conflict resolution: %w", err)
+		}
+		result.ConflictsResolved = true
+	}
+	result.Merged = true
+	_ = conn.QueryRowContext(ctx, "SELECT DOLT_HASHOF('HEAD')").Scan(&afterCommit)
+	if beforeCommit != afterCommit {
+		result.PulledCommits = 1
+	}
+	return nil
+}
+
 // filteredPushToPeer pushes to a peer after filtering out excluded issue types.
 // When excludeTypes is empty, delegates directly to PushTo (no filtering).
 //
@@ -374,6 +374,26 @@ func (s *DoltStore) filteredPushToPeer(ctx context.Context, peer string, exclude
 	if len(excludeTypes) == 0 {
 		return s.PushTo(ctx, peer)
 	}
+	// Resolve the route and peer credentials before pinning the SQL session.
+	// On the SQL route the environment lock must precede the publication
+	// lock, just as it does for pull. No store-pool queries are permitted
+	// by the push callback while the staging branch is alive.
+	gitProtocol := s.isPeerGitProtocolRemote(ctx, peer)
+	return s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
+		if gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
+			return s.publishFilteredBranch(ctx, excludeTypes, func(refspec string) error {
+				return s.doltCLIPushRefToPeer(ctx, peer, refspec, creds)
+			})
+		}
+		return withEnvCredentials(creds, func() error {
+			return s.publishFilteredBranch(ctx, excludeTypes, func(refspec string) error {
+				return s.execWithLongTimeout(ctx, "CALL DOLT_PUSH(?, ?)", peer, refspec)
+			})
+		})
+	})
+}
+
+func (s *DoltStore) publishFilteredBranch(ctx context.Context, excludeTypes []string, push func(string) error) error {
 
 	// Pin a single connection for session-scoped branch operations.
 	conn, err := s.db.Conn(ctx)
@@ -468,7 +488,7 @@ func (s *DoltStore) filteredPushToPeer(ctx context.Context, peer string, exclude
 
 	// Push staging branch to peer, mapped to the peer's expected branch name.
 	refspec := federationStagingBranch + ":" + s.branch
-	return s.pushRefToPeer(ctx, peer, refspec)
+	return push(refspec)
 }
 
 // isPeerGitProtocolRemote checks whether a specific peer remote URL uses the git wire
@@ -524,19 +544,10 @@ func (s *DoltStore) doltCLIPushRefToPeer(ctx context.Context, peer string, refsp
 // Used for git-protocol remotes where CALL DOLT_PULL times out through the SQL connection.
 // Credentials are set on the subprocess environment only via cmd.Env.
 func (s *DoltStore) doltCLIPullFromPeer(ctx context.Context, peer string, creds *remoteCredentials) error {
-	cmd := exec.CommandContext(ctx, "dolt", "pull", peer, s.branch) // #nosec G204 -- fixed command with validated peer/branch
-	cmd.Dir = s.CLIDir()
-	creds.applyToCmd(cmd)
-	_, unlock, err := s.lockPublication(ctx)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to pull from peer %s: %s: %w", peer, strings.TrimSpace(string(out)), err)
-	}
-	return nil
+	// A separate process can outlive this process or its SQL session and
+	// continue mutating after the server has released the named lock.
+	// Do not start a managed pull whose publication scope cannot be held.
+	return fmt.Errorf("CLI pull from peer %s is unavailable: cannot guarantee the database publication lock for a separate process", peer)
 }
 
 // doltCLIFetchFromPeer shells out to `dolt fetch` for a specific peer remote.

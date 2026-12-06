@@ -2095,24 +2095,9 @@ func (s *DoltStore) doltCLIPush(ctx context.Context, remote string, force bool, 
 // Used for git-protocol remotes where CALL DOLT_PULL times out through the SQL connection.
 // If creds is non-nil, credentials are set on the subprocess environment only.
 func (s *DoltStore) doltCLIPull(ctx context.Context, remote string, creds *remoteCredentials) error {
-	ctx, cancel := context.WithTimeout(ctx, cliExecTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "dolt", "pull", remote, s.branch) // #nosec G204 -- fixed command
-	cmd.Dir = s.CLIDir()
-	creds.applyToCmd(cmd)
-	if s.isS3Remote(ctx, remote) {
-		applyS3ChecksumEnvToCmd(cmd)
-	}
-	_, unlock, err := s.lockPublication(ctx)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("dolt pull failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
+	// A separate process can outlive this process or its SQL session and
+	// continue mutating after the server releases the named lock.
+	return fmt.Errorf("CLI pull from %s is unavailable: cannot guarantee the database publication lock for a separate process", remote)
 }
 
 // Push pushes commits to the remote.
@@ -2458,11 +2443,12 @@ func (s *DoltStore) Checkout(ctx context.Context, branch string) (retErr error) 
 		)...),
 	)
 	defer func() { endSpan(span, retErr) }()
-	conn, err := s.db.Conn(ctx)
+	ctx, unlock, err := s.lockPublication(ctx)
 	if err != nil {
-		return fmt.Errorf("acquire connection for checkout: %w", err)
+		return err
 	}
-	defer conn.Close()
+	defer unlock()
+	conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
 	if err := versioncontrolops.CheckoutBranch(ctx, conn, branch); err != nil {
 		return err
 	}
