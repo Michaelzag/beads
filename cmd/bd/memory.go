@@ -88,9 +88,10 @@ Examples:
 			verb = "Updated"
 		}
 
-		if err := store.SetConfig(ctx, storageKey, insight); err != nil {
+		if err := store.PublishConfig(ctx, storageKey, &insight, fmt.Sprintf("bd: remember %s", key)); err != nil {
 			FatalErrorRespectJSON("storing memory: %v", err)
 		}
+		commandDidExplicitDoltCommit = true
 		commandDidWrite.Store(true)
 
 		if jsonOutput {
@@ -228,9 +229,10 @@ Examples:
 			os.Exit(1)
 		}
 
-		if err := store.DeleteConfig(ctx, storageKey); err != nil {
+		if err := store.PublishConfig(ctx, storageKey, nil, fmt.Sprintf("bd: forget %s", key)); err != nil {
 			FatalErrorRespectJSON("forgetting memory: %v", err)
 		}
+		commandDidExplicitDoltCommit = true
 		commandDidWrite.Store(true)
 
 		if jsonOutput {

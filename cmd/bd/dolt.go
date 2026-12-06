@@ -386,15 +386,16 @@ For more options (--stdin, custom messages), see: bd vc commit`,
 		if msg == "" {
 			msg = fmt.Sprintf("bd: dolt commit (auto-commit) by %s", getActor())
 		}
-		if err := st.Commit(ctx, msg); err != nil {
-			if isDoltNothingToCommit(err) {
-				fmt.Println("Nothing to commit.")
-				return
-			}
+		commandDidExplicitDoltCommit = true
+		hash, err := st.CommitExplicit(ctx, msg)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
-		commandDidExplicitDoltCommit = true
+		if hash == "" {
+			fmt.Println("Nothing to commit.")
+			return
+		}
 		fmt.Println("Committed.")
 	},
 }

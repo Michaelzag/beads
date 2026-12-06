@@ -27,6 +27,11 @@ func (s *DoltStore) CreateIssue(ctx context.Context, issue *types.Issue, actor s
 	if useWispsTable && !issue.NoHistory {
 		issue.Ephemeral = true // infra types get marked ephemeral (legacy behavior)
 	}
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	var result issueops.CreateIssueResult
 	if err := s.withRetryTx(ctx, func(tx *sql.Tx) error {
@@ -88,6 +93,11 @@ func (s *DoltStore) CreateIssuesWithFullOptions(ctx context.Context, issues []*t
 	if len(issues) == 0 {
 		return nil
 	}
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	// All-wisps fast path: one SQL transaction, no Dolt versioning.
 	// Covers both ephemeral issues and no-history issues (both skip DOLT_COMMIT).
@@ -175,11 +185,11 @@ func (s *DoltStore) UpdateIssue(ctx context.Context, id string, updates map[stri
 		return s.DemoteToWisp(ctx, id, updates, actor)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, unlock, err := s.beginPublicationTx(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer unlock()
 
 	_, err = issueops.UpdateIssueInTx(ctx, tx, id, updates, actor)
 	if err != nil {
@@ -280,11 +290,11 @@ func (s *DoltStore) ClaimAssignedIssue(ctx context.Context, id string, actor str
 }
 
 func (s *DoltStore) claimIssue(ctx context.Context, id string, actor string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, unlock, err := s.beginPublicationTx(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer unlock()
 
 	if _, err := issueops.ClaimIssueInTx(ctx, tx, id, actor); err != nil {
 		return err
@@ -345,11 +355,11 @@ func (s *DoltStore) ReleaseClaimWithResult(ctx context.Context, id, expectedAssi
 
 // ClaimReadyIssue atomically claims the first ready issue matching filter.
 func (s *DoltStore) ClaimReadyIssue(ctx context.Context, filter types.WorkFilter, actor string) (*types.Issue, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, unlock, err := s.beginPublicationTx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer unlock()
 
 	claimed, err := issueops.ClaimReadyIssueInTx(ctx, tx, filter, actor)
 	if err != nil {
@@ -404,11 +414,11 @@ func (s *DoltStore) CloseIssue(ctx context.Context, id string, reason string, ac
 		return s.closeWisp(ctx, id, reason, actor, session)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, unlock, err := s.beginPublicationTx(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer unlock()
 
 	if _, err := issueops.CloseIssueInTx(ctx, tx, id, reason, actor, session); err != nil {
 		return err

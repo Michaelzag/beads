@@ -35,6 +35,7 @@ import (
 	"github.com/steveyegge/beads/internal/debug"
 	"github.com/steveyegge/beads/internal/lockfile"
 	"github.com/steveyegge/beads/internal/storage/doltutil"
+	"github.com/steveyegge/beads/internal/storage/schema"
 )
 
 // ErrServerNotRunning is returned by Stop when the Dolt server is not running.
@@ -1029,30 +1030,11 @@ func FlushWorkingSet(host string, port int) error {
 
 	var flushed int
 	for _, dbName := range databases {
-		// Check for uncommitted changes via dolt_status
-		var hasChanges bool
-		row := db.QueryRowContext(ctx, fmt.Sprintf("SELECT COUNT(*) > 0 FROM `%s`.dolt_status", dbName))
-		if err := row.Scan(&hasChanges); err != nil {
-			// dolt_status may not exist for non-beads databases; skip
-			continue
-		}
-		if !hasChanges {
-			continue
-		}
-
-		// Commit all uncommitted changes
-		_, err := db.ExecContext(ctx, fmt.Sprintf("USE `%s`", dbName))
+		committed, err := flushDatabase(ctx, db, dbName)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "flush: failed to USE %s: %v\n", dbName, err)
-			continue
+			return err
 		}
-		_, err = db.ExecContext(ctx, "CALL DOLT_COMMIT('-Am', 'auto-flush: commit working set before server stop')")
-		if err != nil {
-			errStr := strings.ToLower(err.Error())
-			if strings.Contains(errStr, "nothing to commit") || strings.Contains(errStr, "no changes") {
-				continue
-			}
-			fmt.Fprintf(os.Stderr, "flush: failed to commit %s: %v\n", dbName, err)
+		if !committed {
 			continue
 		}
 		flushed++
@@ -1062,6 +1044,34 @@ func FlushWorkingSet(host string, port int) error {
 		fmt.Fprintf(os.Stderr, "Flushed working set for %d database(s) before server stop\n", flushed)
 	}
 	return nil
+}
+
+func flushDatabase(ctx context.Context, db *sql.DB, dbName string) (bool, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("USE `%s`", dbName)); err != nil {
+		return false, fmt.Errorf("flush: failed to USE %s: %w", dbName, err)
+	}
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	var hasChanges bool
+	if err := conn.QueryRowContext(ctx, "SELECT COUNT(*) > 0 FROM dolt_status").Scan(&hasChanges); err != nil || !hasChanges {
+		return false, nil // Non-versioned databases are skipped.
+	}
+	if _, err := conn.ExecContext(ctx, "CALL DOLT_COMMIT('-Am', 'auto-flush: commit working set before server stop')"); err != nil {
+		errStr := strings.ToLower(err.Error())
+		if strings.Contains(errStr, "nothing to commit") || strings.Contains(errStr, "no changes") {
+			return false, nil
+		}
+		return false, fmt.Errorf("flush: failed to commit %s: %w", dbName, err)
+	}
+	return true, nil
 }
 
 // Stop is idempotent: when the server is already stopped it returns

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/steveyegge/beads/internal/storage"
 	"github.com/steveyegge/beads/internal/ui"
 )
 
@@ -42,8 +44,15 @@ Examples:
 		ctx := rootCtx
 		branchName := args[0]
 
-		// Perform merge
-		conflicts, err := store.Merge(ctx, branchName)
+		// The backing store owns the entire merge/resolution/publication scope.
+		merger, ok := storage.UnwrapStore(store).(interface {
+			MergeWithStrategy(context.Context, string, string) ([]storage.Conflict, error)
+		})
+		if !ok {
+			FatalErrorRespectJSON("merge unavailable: storage does not provide a fenced merge scope")
+			return
+		}
+		conflicts, err := merger.MergeWithStrategy(ctx, branchName, vcMergeStrategy)
 		if err != nil {
 			FatalErrorRespectJSON("failed to merge branch: %v", err)
 		}
@@ -51,16 +60,7 @@ Examples:
 		// Handle conflicts
 		if len(conflicts) > 0 {
 			if vcMergeStrategy != "" {
-				// Auto-resolve conflicts with specified strategy
-				for _, conflict := range conflicts {
-					table := conflict.Field // Field contains table name from GetConflicts
-					if table == "" {
-						table = "issues" // Default to issues table
-					}
-					if err := store.ResolveConflicts(ctx, table, vcMergeStrategy); err != nil {
-						FatalErrorRespectJSON("failed to resolve conflicts: %v", err)
-					}
-				}
+				// The store has resolved and committed all conflicts before returning.
 				if jsonOutput {
 					outputJSON(map[string]interface{}{
 						"merged":        branchName,
@@ -135,22 +135,17 @@ Examples:
 
 		// We are explicitly creating a Dolt commit; avoid redundant auto-commit in PersistentPostRun.
 		commandDidExplicitDoltCommit = true
-		if err := store.Commit(ctx, vcCommitMessage); err != nil {
-			if isDoltNothingToCommit(err) {
-				if jsonOutput {
-					outputJSON(map[string]interface{}{"committed": false, "message": "nothing to commit"})
-				} else {
-					fmt.Println("Nothing to commit")
-				}
-				return
-			}
+		hash, err := store.CommitExplicit(ctx, vcCommitMessage)
+		if err != nil {
 			FatalErrorRespectJSON("failed to commit: %v", err)
 		}
-
-		// Get the new commit hash
-		hash, err := store.GetCurrentCommit(ctx)
-		if err != nil {
-			hash = "(unknown)"
+		if hash == "" {
+			if jsonOutput {
+				outputJSON(map[string]interface{}{"committed": false, "message": "nothing to commit"})
+			} else {
+				fmt.Println("Nothing to commit")
+			}
+			return
 		}
 
 		if jsonOutput {

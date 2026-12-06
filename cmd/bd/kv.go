@@ -81,9 +81,10 @@ Examples:
 		storageKey := kvPrefix + key
 
 		ctx := rootCtx
-		if err := store.SetConfig(ctx, storageKey, value); err != nil {
+		if err := store.PublishConfig(ctx, storageKey, &value, fmt.Sprintf("bd: kv set %s", key)); err != nil {
 			FatalErrorRespectJSON("setting key: %v", err)
 		}
+		commandDidExplicitDoltCommit = true
 
 		if jsonOutput {
 			outputJSON(map[string]string{
@@ -165,9 +166,10 @@ Examples:
 		storageKey := kvPrefix + key
 
 		ctx := rootCtx
-		if err := store.DeleteConfig(ctx, storageKey); err != nil {
+		if err := store.PublishConfig(ctx, storageKey, nil, fmt.Sprintf("bd: kv clear %s", key)); err != nil {
 			FatalErrorRespectJSON("deleting key: %v", err)
 		}
+		commandDidExplicitDoltCommit = true
 
 		if jsonOutput {
 			outputJSON(map[string]string{

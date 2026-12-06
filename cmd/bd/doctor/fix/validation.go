@@ -9,6 +9,7 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/steveyegge/beads/internal/configfile"
 	"github.com/steveyegge/beads/internal/storage/issueops"
+	"github.com/steveyegge/beads/internal/storage/schema"
 	"github.com/steveyegge/beads/internal/types"
 )
 
@@ -37,7 +38,18 @@ func OrphanedDependencies(path string, verbose bool) error {
 		return nil
 	}
 	defer db.Close()
-	tx, err := db.Begin()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -114,7 +126,7 @@ func OrphanedDependencies(path string, verbose bool) error {
 	}
 
 	// Commit changes in Dolt
-	_, _ = db.Exec("CALL DOLT_COMMIT('-Am', 'doctor: remove orphaned dependencies')") // Best effort: commit advisory; schema fix already applied in-memory
+	_, _ = conn.ExecContext(ctx, "CALL DOLT_COMMIT('-Am', 'doctor: remove orphaned dependencies')") // Best effort: commit advisory; schema fix already applied in-memory
 
 	fmt.Printf("  Fixed %d orphaned dependency reference(s)\n", removed)
 	return nil
@@ -136,7 +148,18 @@ func ChildParentDependencies(path string, verbose bool) error {
 		return nil
 	}
 	defer db.Close()
-	tx, err := db.Begin()
+	ctx := context.Background()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -214,7 +237,7 @@ func ChildParentDependencies(path string, verbose bool) error {
 	}
 
 	// Commit changes in Dolt
-	_, _ = db.Exec("CALL DOLT_COMMIT('-Am', 'doctor: remove child-parent dependency anti-patterns')") // Best effort: commit advisory; schema fix already applied in-memory
+	_, _ = conn.ExecContext(ctx, "CALL DOLT_COMMIT('-Am', 'doctor: remove child-parent dependency anti-patterns')") // Best effort: commit advisory; schema fix already applied in-memory
 
 	fmt.Printf("  Fixed %d child→parent dependency anti-pattern(s)\n", removed)
 	return nil

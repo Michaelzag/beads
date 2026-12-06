@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"strings"
 	"time"
 )
 
@@ -15,8 +16,9 @@ const (
 	migrationLockNameMaxLength = 64
 	// Keep this below the server-mode callers' retry budgets so a contended
 	// lock wait can time out and still leave room for a real retry.
-	migrationLockAcquireTimeoutSeconds = 5
-	migrationLockCleanupTimeout        = 5 * time.Second
+	migrationLockAcquireTimeoutSeconds   = 5
+	migrationLockCleanupTimeout          = 5 * time.Second
+	publicationLockAcquireTimeoutSeconds = 30
 )
 
 var (
@@ -37,6 +39,8 @@ func IsMigrationLockError(err error) bool {
 // MigrationLockName returns a Dolt/MySQL named-lock key within the documented
 // 64-byte limit while preserving readable names when they already fit.
 func MigrationLockName(databaseName string) string {
+	// Revision-qualified databases share the same working database fence.
+	databaseName, _, _ = strings.Cut(databaseName, "/")
 	raw := migrationLockPrefix + databaseName
 	if len(raw) <= migrationLockNameMaxLength {
 		return raw
@@ -81,6 +85,36 @@ func AcquireMigrationLock(ctx context.Context, conn *sql.Conn, lockName string) 
 		return fmt.Errorf("schema: acquire migration lock: %w: timeout", ErrMigrationLockUnavailable)
 	}
 	return nil
+}
+
+// AcquirePublicationLock shares the per-database migration/seat fence with
+// managed writers. Acquire before starting the mutation transaction, and
+// retain the pinned session until all staging and publication is finished.
+// This is cooperative: direct administrator SQL that does not take the
+// named lock can still publish concurrently.
+func AcquirePublicationLock(ctx context.Context, conn *sql.Conn) (func(), error) {
+	var database string
+	if err := conn.QueryRowContext(ctx, "SELECT DATABASE()").Scan(&database); err != nil {
+		return nil, fmt.Errorf("read publication database: %w", err)
+	}
+	lockName := MigrationLockName(database)
+	// A server connection may have a 10s read deadline. Poll in five-second
+	// server waits rather than letting a long GET_LOCK outlive the socket.
+	for waited := 0; waited < publicationLockAcquireTimeoutSeconds; waited += migrationLockAcquireTimeoutSeconds {
+		var locked sql.NullInt64
+		if err := conn.QueryRowContext(ctx, "SELECT GET_LOCK(?, ?)", lockName, migrationLockAcquireTimeoutSeconds).Scan(&locked); err != nil {
+			discardConn(conn)
+			return nil, fmt.Errorf("acquire publication lock: %w", err)
+		}
+		if !locked.Valid {
+			discardConn(conn)
+			return nil, fmt.Errorf("publication lock unavailable (returned NULL)")
+		}
+		if locked.Int64 == 1 {
+			return func() { _ = ReleaseMigrationLock(conn, lockName) }, nil
+		}
+	}
+	return nil, fmt.Errorf("publication lock unavailable (timeout after %d seconds); retry the operation", publicationLockAcquireTimeoutSeconds)
 }
 
 // ReleaseMigrationLock releases the named schema migration lock from the same

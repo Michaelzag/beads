@@ -49,14 +49,22 @@ func (p *doltSQLProvider) BeginTx(ctx context.Context) (Tx, error) {
 	if err != nil {
 		return nil, fmt.Errorf("uow: pin connection: %w", err)
 	}
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 
 	_, err = conn.ExecContext(ctx, "START TRANSACTION;")
 	if err != nil {
+		unlock()
+		_ = conn.Close()
 		return nil, fmt.Errorf("uow: failed to start transaction: %w", err)
 	}
 
 	return &doltServerTx{
-		conn: conn,
+		conn:   conn,
+		unlock: unlock,
 	}, nil
 }
 

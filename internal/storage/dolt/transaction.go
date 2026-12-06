@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/steveyegge/beads/internal/storage"
 	"github.com/steveyegge/beads/internal/storage/issueops"
+	"github.com/steveyegge/beads/internal/storage/schema"
 	"github.com/steveyegge/beads/internal/storage/versioncontrolops"
 	"github.com/steveyegge/beads/internal/types"
 )
@@ -90,6 +91,11 @@ func (s *DoltStore) runDoltTransaction(ctx context.Context, fn func(storage.Tran
 		return fmt.Errorf("failed to acquire connection: %w", err)
 	}
 	defer conn.Close()
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	sqlTx, err := conn.BeginTx(ctx, nil)
 	if err != nil {

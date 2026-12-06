@@ -10,6 +10,8 @@ import (
 	"os"
 
 	"github.com/steveyegge/beads/internal/storage"
+	"github.com/steveyegge/beads/internal/storage/issueops"
+	"github.com/steveyegge/beads/internal/storage/schema"
 	"github.com/steveyegge/beads/internal/storage/versioncontrolops"
 )
 
@@ -36,7 +38,25 @@ func (s *EmbeddedDoltStore) withDBConn(ctx context.Context, fn func(db versionco
 		s.cleanGitRemoteCacheGarbage()
 	}()
 
-	return fn(db)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return fn(conn)
+}
+
+// withPublicationDBConn fences only operations which mutate the shared branch.
+func (s *EmbeddedDoltStore) withPublicationDBConn(ctx context.Context, fn func(db versioncontrolops.DBConn) error) error {
+	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+		conn := db.(*sql.Conn)
+		unlock, err := schema.AcquirePublicationLock(ctx, conn)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		return fn(conn)
+	})
 }
 
 func (s *EmbeddedDoltStore) Commit(ctx context.Context, message string) error {
@@ -52,6 +72,16 @@ func (s *EmbeddedDoltStore) Commit(ctx context.Context, message string) error {
 // so this is just an alias to satisfy the VersionControl interface (GH#3216).
 func (s *EmbeddedDoltStore) CommitWithConfig(ctx context.Context, message string) error {
 	return s.Commit(ctx, message)
+}
+
+func (s *EmbeddedDoltStore) CommitExplicit(ctx context.Context, message string) (string, error) {
+	var hash string
+	err := s.withConn(ctx, true, func(tx *sql.Tx) error {
+		var err error
+		hash, err = issueops.CommitAllInTx(ctx, tx, message, "")
+		return err
+	})
+	return hash, err
 }
 
 func (s *EmbeddedDoltStore) AddRemote(ctx context.Context, name, url string) error {
@@ -83,7 +113,7 @@ func (s *EmbeddedDoltStore) Branch(ctx context.Context, name string) error {
 }
 
 func (s *EmbeddedDoltStore) Checkout(ctx context.Context, branch string) error {
-	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+	return s.withPublicationDBConn(ctx, func(db versioncontrolops.DBConn) error {
 		return versioncontrolops.CheckoutBranch(ctx, db, branch)
 	})
 }
@@ -153,9 +183,33 @@ func (s *EmbeddedDoltStore) Log(ctx context.Context, limit int) ([]storage.Commi
 
 func (s *EmbeddedDoltStore) Merge(ctx context.Context, branch string) ([]storage.Conflict, error) {
 	var conflicts []storage.Conflict
-	err := s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+	err := s.withPublicationDBConn(ctx, func(db versioncontrolops.DBConn) error {
 		var err error
 		conflicts, err = versioncontrolops.Merge(ctx, db, branch, commitAuthor)
+		return err
+	})
+	return conflicts, err
+}
+
+// MergeWithStrategy resolves and publishes on the same pinned embedded session.
+func (s *EmbeddedDoltStore) MergeWithStrategy(ctx context.Context, branch, strategy string) ([]storage.Conflict, error) {
+	var conflicts []storage.Conflict
+	err := s.withPublicationDBConn(ctx, func(db versioncontrolops.DBConn) error {
+		var err error
+		conflicts, err = versioncontrolops.Merge(ctx, db, branch, commitAuthor)
+		if err != nil || len(conflicts) == 0 || strategy == "" {
+			return err
+		}
+		for _, conflict := range conflicts {
+			table := conflict.Field
+			if table == "" {
+				table = "issues"
+			}
+			if err := versioncontrolops.ResolveConflicts(ctx, db, table, strategy); err != nil {
+				return err
+			}
+		}
+		_, err = db.ExecContext(ctx, "CALL DOLT_COMMIT('-Am', ?)", fmt.Sprintf("Resolve conflicts from %s using %s strategy", branch, strategy))
 		return err
 	})
 	return conflicts, err
@@ -172,7 +226,7 @@ func (s *EmbeddedDoltStore) GetConflicts(ctx context.Context) ([]storage.Conflic
 }
 
 func (s *EmbeddedDoltStore) ResolveConflicts(ctx context.Context, table string, strategy string) error {
-	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+	return s.withPublicationDBConn(ctx, func(db versioncontrolops.DBConn) error {
 		return versioncontrolops.ResolveConflicts(ctx, db, table, strategy)
 	})
 }
@@ -216,9 +270,7 @@ func (s *EmbeddedDoltStore) Push(ctx context.Context) error {
 }
 
 func (s *EmbeddedDoltStore) Pull(ctx context.Context) error {
-	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
-		return versioncontrolops.Pull(ctx, db, defaultRemote, s.branch, remoteAuthUser())
-	})
+	return s.PullRemote(ctx, defaultRemote)
 }
 
 func (s *EmbeddedDoltStore) ForcePush(ctx context.Context) error {
@@ -356,7 +408,7 @@ func (s *EmbeddedDoltStore) RestoreDatabase(ctx context.Context, dir string, for
 		return err
 	}
 
-	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+	return s.withPublicationDBConn(ctx, func(db versioncontrolops.DBConn) error {
 		return versioncontrolops.BackupRestore(ctx, db, backupURL, s.database, force)
 	})
 }

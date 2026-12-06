@@ -98,10 +98,10 @@ func TestPullWithAutoResolve_BranchTrackingSuccess(t *testing.T) {
 	}
 	t.Logf("confirmed GH#3144 scenario: DOLT_PULL produced tracking error: %v", rawPullErr)
 
-	// ── Verify the fix: pullWithAutoResolve succeeds via fallback ──────────────
-	err = localStore.pullWithAutoResolve(ctx, "CALL DOLT_PULL(?, ?)", "origin", "main")
+	// Fetch and merge without branch tracking.
+	err = localStore.PullRemote(ctx, "origin")
 	if err != nil {
-		t.Errorf("pullWithAutoResolve should succeed via DOLT_FETCH+DOLT_MERGE fallback, got: %v", err)
+		t.Errorf("fetch + merge should succeed without branch tracking, got: %v", err)
 	}
 	var got string
 	if err := localStore.db.QueryRowContext(ctx, "SELECT value FROM branch_tracking_marker WHERE id = 1").Scan(&got); err != nil {

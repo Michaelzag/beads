@@ -53,6 +53,12 @@ func (s *DoltStore) SetConfig(ctx context.Context, key, value string) error {
 	return nil
 }
 
+func (s *DoltStore) PublishConfig(ctx context.Context, key string, value *string, message string) error {
+	return s.withRetryTx(ctx, func(tx *sql.Tx) error {
+		return issueops.PublishConfigInTx(ctx, tx, key, value, message, s.commitAuthorString())
+	})
+}
+
 // GetConfig retrieves a configuration value
 func (s *DoltStore) GetConfig(ctx context.Context, key string) (string, error) {
 	var value string

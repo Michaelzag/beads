@@ -33,6 +33,12 @@ func (s *EmbeddedDoltStore) SetConfig(ctx context.Context, key, value string) er
 	})
 }
 
+func (s *EmbeddedDoltStore) PublishConfig(ctx context.Context, key string, value *string, message string) error {
+	return s.withConn(ctx, true, func(tx *sql.Tx) error {
+		return issueops.PublishConfigInTx(ctx, tx, key, value, message, "")
+	})
+}
+
 func (s *EmbeddedDoltStore) GetConfig(ctx context.Context, key string) (string, error) {
 	var value string
 	err := s.withConn(ctx, false, func(tx *sql.Tx) error {
