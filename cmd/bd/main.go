@@ -612,7 +612,7 @@ func restoreChangeDirSelection() {
 }
 
 func isSeatProtocolCommand(name string) bool {
-	return name == "seat-admission" || name == "seat-fence"
+	return name == "seat-admission" || name == "seat-fence" || name == "seat-receipt-history"
 }
 
 func isGuardedTrackerCommand(name string) bool {
@@ -638,7 +638,7 @@ var rootCmd = &cobra.Command{
 		isConditionalClose := isConditionalCloseCommand(cmdName)
 		isSeatProtocol := isSeatProtocolCommand(cmdName)
 		isGuardedCommand := isGuardedTrackerCommand(cmdName)
-		isSeatRead := isSeatProtocol && len(args) == 1 && args[0] == "read"
+		isSeatRead := cmdName == "seat-receipt-history" || (isSeatProtocol && len(args) == 1 && args[0] == "read")
 		// Preserve legacy close-claim signal handling. Other guarded
 		// commands and history must not flush someone else's batch.
 		allowBatchFlush := !isHistory && (!isGuardedCommand || cmdName == "close-claim")
@@ -661,8 +661,11 @@ var rootCmd = &cobra.Command{
 
 		// Initialize OTel (no-op unless BD_OTEL_METRICS_URL or BD_OTEL_STDOUT=true).
 		// Must run before any DB access so SQL spans nest under command spans.
-		if err := telemetry.Init(rootCtx, "bd", Version); err != nil {
-			debug.Logf("warning: telemetry init failed: %v", err)
+		// A raw protocol must keep stdout exclusively for its response.
+		if cmdName != "seat-receipt-history" || os.Getenv("BD_OTEL_STDOUT") != "true" {
+			if err := telemetry.Init(rootCtx, "bd", Version); err != nil {
+				debug.Logf("warning: telemetry init failed: %v", err)
+			}
 		}
 
 		// Start root span for this command. rootCtx now carries the span, so
@@ -918,6 +921,9 @@ var rootCmd = &cobra.Command{
 				}
 
 				if cmd.Name() != "import" && cmd.Name() != "setup" {
+					if cmdName == "seat-receipt-history" {
+						outputJSONRaw(seatReceiptHistoryUnavailableResponse())
+					}
 					// No database found - provide context-aware error message
 					fmt.Fprintf(os.Stderr, "Error: no beads database found\n")
 					fmt.Fprintf(os.Stderr, "Hint: %s\n", diagHint())
@@ -1058,6 +1064,9 @@ var rootCmd = &cobra.Command{
 		// Keep standalone CLI auto-start behavior centralized so doctor and
 		// other helper paths stay in lockstep with the main command path.
 		if isGuardedCommand && proxiedServerMode {
+			if cmdName == "seat-receipt-history" {
+				outputJSONRaw(seatReceiptHistoryUnavailableResponse())
+			}
 			FatalError("configured store does not support %s", cmdName)
 		}
 		if !isGuardedCommand && !isHistory {
@@ -1106,6 +1115,10 @@ var rootCmd = &cobra.Command{
 		storeIsReadOnly = doltCfg.ReadOnly
 
 		if err != nil {
+			if cmdName == "seat-receipt-history" {
+				outputJSONRaw(seatReceiptHistoryUnavailableResponse())
+				FatalError("failed to open database: %v", err)
+			}
 			// Check for fresh clone scenario
 			if handleFreshCloneError(err) {
 				os.Exit(1)

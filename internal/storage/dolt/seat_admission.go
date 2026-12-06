@@ -68,6 +68,19 @@ func (s *DoltStore) ReadSeatCloseView(ctx context.Context, intent issueops.SeatO
 	return view, err
 }
 
+// ReadSeatReceiptHistory reports one acquired claim receipt's history facts
+// from a single read transaction pinned to the served branch's HEAD in this
+// store's tracker namespace.
+func (s *DoltStore) ReadSeatReceiptHistory(ctx context.Context, workItemID, receiptID string) (issueops.SeatReceiptHistory, error) {
+	var history issueops.SeatReceiptHistory
+	err := s.withReadTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		history, err = issueops.ReadSeatReceiptHistoryInTx(ctx, tx, s.database, workItemID, receiptID)
+		return err
+	})
+	return history, err
+}
+
 // AdvanceSeatFence publishes an adjacent epoch transition for a protected move.
 func (s *DoltStore) AdvanceSeatFence(ctx context.Context, seatID string, expectedEpoch, nextEpoch int64, moveID string) (issueops.SeatFence, error) {
 	return s.publishSeatFence(ctx, issueops.SeatFence{SeatID: seatID, Epoch: nextEpoch, MoveID: moveID}, expectedEpoch, false)

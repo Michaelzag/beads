@@ -178,6 +178,76 @@ items, plus:
   `assignee`. Null for a wisp, or for an issue row that has no lineage yet;
   a seat claim refuses such a row.
 
+### `bd seat-receipt-history --json`
+
+This read-only seat protocol command accepts one JSON object on stdin, for
+example `{"work_item_id":"beads-abc","receipt_id":"_seat_operation_receipt_v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`.
+Use the exact work item ID and receipt ID (64 lowercase hex digits after the
+prefix). Malformed input is rejected before the store opens, with nonzero exit
+and no JSON facts. This machine protocol emits a raw object regardless of
+`BD_JSON_ENVELOPE`.
+
+An available read exits zero. `issue` comes from the named tracker branch at
+the full commit hash `head`, not the working tree. For a receipt committed at
+that HEAD, `introducing_commit` identifies its first appearance in that HEAD's
+`DOLT_LOG` and `receipt_commit_is_ancestor` is true.
+
+```json
+{
+  "status": "available",
+  "work_item_id": "beads-abc",
+  "receipt_id": "_seat_operation_receipt_v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "tracker_namespace": "beads",
+  "branch": "main",
+  "head": "0123456789abcdefghijklmnopqrstuv",
+  "issue": {
+    "status": "in_progress",
+    "assignee": "seat-blue",
+    "holder_lineage": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+  },
+  "receipt": {
+    "id": "_seat_operation_receipt_v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "disposition": "acquired",
+    "assignee_slug": "seat-blue",
+    "holder_lineage": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "found_in": "head",
+    "introducing_commit": "0123456789abcdefghijklmnopqrstuv"
+  },
+  "receipt_commit_is_ancestor": true,
+  "issue_changed_since_receipt": false
+}
+```
+
+`issue_changed_since_receipt` is true if the issue is missing or has a
+different assignee or holder lineage in the introducing commit or any commit
+in the range from receipt to HEAD. The range includes merged side-branch
+commits not reachable from the receipt commit itself. Any difference between
+the working issue row and HEAD also sets it to true.
+
+If the receipt is absent at HEAD but found in the working set or at another
+local branch's tip, `found_in` is `working_set` or `branch` (the latter also
+sets `found_on_branch`). `introducing_commit` and `issue_changed_since_receipt`
+are both null and `receipt_commit_is_ancestor` is false.
+If such a receipt has a reachable historical introduction but is no longer
+present at HEAD, the read is unavailable instead of asserting non-ancestry.
+
+An unavailable read exits nonzero and emits just the request coordinates and
+a reason, without any history facts:
+
+```json
+{
+  "status": "unavailable",
+  "reason": "receipt_missing",
+  "work_item_id": "beads-abc",
+  "receipt_id": "_seat_operation_receipt_v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
+```
+
+Reasons: `head_not_pinned`, `receipt_missing`, `receipt_invalid`,
+`receipt_not_acquired`, `receipt_lineage_missing`, `issue_missing`,
+`issue_lineage_missing`, and `query_failed`. These are tracker facts only;
+the command does not decide `seat_proven`.
+
 ### `import --json`
 
 Returns a summary object when `--json` is active:
