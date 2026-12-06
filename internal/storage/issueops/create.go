@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/steveyegge/beads/internal/storage"
+	"github.com/steveyegge/beads/internal/storage/eventprovenance"
 	"github.com/steveyegge/beads/internal/types"
 )
 
@@ -576,11 +577,10 @@ func PersistLabels(ctx context.Context, tx *sql.Tx, issue *types.Issue, actor, e
 		}
 		result.markChanged(labelTable)
 		comment := "Added label: " + label
-		//nolint:gosec // G201: eventTable is determined by ephemeral flag
-		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
-			INSERT INTO %s (issue_id, event_type, actor, comment)
-			VALUES (?, ?, ?, ?)
-		`, eventTable), issue.ID, types.EventLabelAdded, actor, comment); err != nil {
+		if err := eventprovenance.Record(ctx, tx, eventTable, eventprovenance.Event{
+			IssueID: issue.ID, Type: string(types.EventLabelAdded), Actor: actor,
+			Comment: eventprovenance.String(comment),
+		}, !strings.HasPrefix(label, "repo:")); err != nil {
 			return result, fmt.Errorf("failed to record label event %q for %s: %w", label, issue.ID, err)
 		}
 		result.markChanged(eventTable)

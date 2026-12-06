@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/steveyegge/beads/internal/storage"
+	"github.com/steveyegge/beads/internal/storage/eventprovenance"
 	"github.com/steveyegge/beads/internal/types"
 )
 
@@ -257,11 +258,10 @@ func updateIssueIDInTx(ctx context.Context, tx *sql.Tx, oldID, newID string, iss
 		return err
 	}
 
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO events (issue_id, event_type, actor, old_value, new_value)
-		VALUES (?, 'renamed', ?, ?, ?)
-	`, newID, actor, oldID, newID)
-	return err
+	return eventprovenance.Record(ctx, tx, "events", eventprovenance.Event{
+		IssueID: newID, Type: "renamed", Actor: actor,
+		OldValue: eventprovenance.String(oldID), NewValue: eventprovenance.String(newID),
+	}, true)
 }
 
 func updateWispIDInTx(ctx context.Context, tx *sql.Tx, oldID, newID string, issue *types.Issue, actor string) error {
@@ -278,10 +278,10 @@ func updateWispIDInTx(ctx context.Context, tx *sql.Tx, oldID, newID string, issu
 		return fmt.Errorf("wisp not found: %s", oldID)
 	}
 
-	if _, err = tx.ExecContext(ctx, `
-		INSERT INTO wisp_events (issue_id, event_type, actor, old_value, new_value)
-		VALUES (?, 'renamed', ?, ?, ?)
-	`, newID, actor, oldID, newID); err != nil {
+	if err := eventprovenance.Record(ctx, tx, "wisp_events", eventprovenance.Event{
+		IssueID: newID, Type: "renamed", Actor: actor,
+		OldValue: eventprovenance.String(oldID), NewValue: eventprovenance.String(newID),
+	}, true); err != nil {
 		return err
 	}
 

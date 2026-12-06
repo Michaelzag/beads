@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/steveyegge/beads/internal/storage"
+	"github.com/steveyegge/beads/internal/storage/eventprovenance"
 	"github.com/steveyegge/beads/internal/types"
 )
 
@@ -415,13 +416,11 @@ func CloseGuardTokenInTx(ctx context.Context, tx *sql.Tx, id string) (string, er
 }
 
 // RecordFullEventInTable records an event with both old and new values.
-//
-//nolint:gosec // G201: table is from WispTableRouting ("events" or "wisp_events")
 func RecordFullEventInTable(ctx context.Context, tx *sql.Tx, table, issueID string, eventType types.EventType, actor, oldValue, newValue string) error {
-	_, err := tx.ExecContext(ctx, fmt.Sprintf(`
-		INSERT INTO %s (issue_id, event_type, actor, old_value, new_value)
-		VALUES (?, ?, ?, ?, ?)
-	`, table), issueID, eventType, actor, oldValue, newValue)
+	err := eventprovenance.Record(ctx, tx, table, eventprovenance.Event{
+		IssueID: issueID, Type: string(eventType), Actor: actor,
+		OldValue: eventprovenance.String(oldValue), NewValue: eventprovenance.String(newValue),
+	}, true)
 	if err != nil {
 		return fmt.Errorf("record event in %s: %w", table, err)
 	}

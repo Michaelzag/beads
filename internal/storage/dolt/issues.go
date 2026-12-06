@@ -11,6 +11,7 @@ import (
 
 	"github.com/steveyegge/beads/internal/idgen"
 	"github.com/steveyegge/beads/internal/storage"
+	"github.com/steveyegge/beads/internal/storage/eventprovenance"
 	"github.com/steveyegge/beads/internal/storage/issueops"
 	"github.com/steveyegge/beads/internal/types"
 )
@@ -551,10 +552,10 @@ func doltBuildSQLInClause(ids []string) (string, []interface{}) {
 // =============================================================================
 
 func recordEvent(ctx context.Context, tx *sql.Tx, issueID string, eventType types.EventType, actor, oldValue, newValue string) error {
-	_, err := tx.ExecContext(ctx, `
-		INSERT INTO events (issue_id, event_type, actor, old_value, new_value)
-		VALUES (?, ?, ?, ?, ?)
-	`, issueID, eventType, actor, oldValue, newValue)
+	err := eventprovenance.Record(ctx, tx, "events", eventprovenance.Event{
+		IssueID: issueID, Type: string(eventType), Actor: actor,
+		OldValue: eventprovenance.String(oldValue), NewValue: eventprovenance.String(newValue),
+	}, true)
 	return wrapExecError("record event", err)
 }
 

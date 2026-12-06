@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/steveyegge/beads/internal/storage/eventprovenance"
 	"github.com/steveyegge/beads/internal/types"
 )
 
@@ -147,9 +148,10 @@ func AddLabelInTx(ctx context.Context, tx *sql.Tx, labelTable, eventTable, issue
 		return err
 	}
 	comment := "Added label: " + label
-	//nolint:gosec // G201: eventTable is from WispTableRouting ("events" or "wisp_events")
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (issue_id, event_type, actor, comment) VALUES (?, ?, ?, ?)`, eventTable),
-		issueID, types.EventLabelAdded, actor, comment); err != nil {
+	if err := eventprovenance.Record(ctx, tx, eventTable, eventprovenance.Event{
+		IssueID: issueID, Type: string(types.EventLabelAdded), Actor: actor,
+		Comment: eventprovenance.String(comment),
+	}, !strings.HasPrefix(label, "repo:")); err != nil {
 		return fmt.Errorf("add label: record event: %w", err)
 	}
 	return nil
@@ -158,8 +160,6 @@ func AddLabelInTx(ctx context.Context, tx *sql.Tx, labelTable, eventTable, issue
 // RemoveLabelInTx removes a label from an issue and records an event within
 // an existing transaction. Automatically routes to wisp tables if the ID is
 // an active wisp.
-//
-//nolint:gosec // G201: table names come from WispTableRouting (hardcoded constants)
 func RemoveLabelInTx(ctx context.Context, tx *sql.Tx, labelTable, eventTable, issueID, label, actor string) error {
 	if labelTable == "" || eventTable == "" {
 		isWisp := IsActiveWispInTx(ctx, tx, issueID)
@@ -171,12 +171,15 @@ func RemoveLabelInTx(ctx context.Context, tx *sql.Tx, labelTable, eventTable, is
 			eventTable = et
 		}
 	}
-	if err := RemoveLabelWithoutEventInTx(ctx, tx, labelTable, issueID, label); err != nil {
+	storedLabel, err := removeLabelWithoutEventInTx(ctx, tx, labelTable, issueID, label)
+	if err != nil {
 		return err
 	}
 	comment := "Removed label: " + label
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (issue_id, event_type, actor, comment) VALUES (?, ?, ?, ?)`, eventTable),
-		issueID, types.EventLabelRemoved, actor, comment); err != nil {
+	if err := eventprovenance.Record(ctx, tx, eventTable, eventprovenance.Event{
+		IssueID: issueID, Type: string(types.EventLabelRemoved), Actor: actor,
+		Comment: eventprovenance.String(comment),
+	}, !strings.HasPrefix(storedLabel, "repo:")); err != nil {
 		return fmt.Errorf("remove label: record event: %w", err)
 	}
 	return nil
@@ -206,26 +209,33 @@ func AddLabelWithoutEventInTx(ctx context.Context, tx *sql.Tx, labelTable, issue
 
 // RemoveLabelWithoutEventInTx removes a label and guards a changed repo label
 // without adding an audit event. Callers supply the routed label table.
+func RemoveLabelWithoutEventInTx(ctx context.Context, tx *sql.Tx, labelTable, issueID, label string) error {
+	_, err := removeLabelWithoutEventInTx(ctx, tx, labelTable, issueID, label)
+	return err
+}
+
+// removeLabelWithoutEventInTx returns the stored label spelling when present,
+// or the requested label when no row matched.
 //
 //nolint:gosec // G201: labelTable is from WispTableRouting.
-func RemoveLabelWithoutEventInTx(ctx context.Context, tx *sql.Tx, labelTable, issueID, label string) error {
+func removeLabelWithoutEventInTx(ctx context.Context, tx *sql.Tx, labelTable, issueID, label string) (string, error) {
 	// Match the existing DELETE's collation, then test the returned spelling
 	// with the same exact prefix check as the close predicate.
 	var storedLabel string
 	err := tx.QueryRowContext(ctx, fmt.Sprintf(`SELECT label FROM %s WHERE issue_id = ? AND label = ?`, labelTable), issueID, label).Scan(&storedLabel)
 	if err == sql.ErrNoRows {
-		return nil
+		return label, nil
 	}
 	if err != nil {
-		return fmt.Errorf("remove label: read stored label: %w", err)
+		return "", fmt.Errorf("remove label: read stored label: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE issue_id = ? AND label = ?`, labelTable), issueID, label); err != nil {
-		return fmt.Errorf("remove label: %w", err)
+		return "", fmt.Errorf("remove label: %w", err)
 	}
 	if strings.HasPrefix(storedLabel, "repo:") {
-		return bumpRepoLabelCloseGuardInTx(ctx, tx, labelTable, issueID)
+		return storedLabel, bumpRepoLabelCloseGuardInTx(ctx, tx, labelTable, issueID)
 	}
-	return nil
+	return storedLabel, nil
 }
 
 func bumpRepoLabelCloseGuardInTx(ctx context.Context, tx *sql.Tx, labelTable, issueID string) error {
