@@ -2302,7 +2302,7 @@ func (s *DoltStore) runPullPublication(ctx context.Context, db *sql.DB, pull fun
 }
 
 // runMainCLIPullBudget charges the unfenced S3 lookup to base's child budget.
-// Pause that budget only while opening/acquiring the separate holder. The
+// Pause that budget only while leasing the pool connection and acquiring its lock. The
 // caller's deadline is never paused.
 func runMainCLIPullBudget(ctx context.Context, timeout time.Duration, lookup func(context.Context), hold func(context.Context, time.Duration, func(context.Context) error) error, child func(context.Context) error) error {
 	deadline := time.Now().Add(timeout)
@@ -2322,27 +2322,17 @@ func runMainCLIPullBudget(ctx context.Context, timeout time.Duration, lookup fun
 	return hold(ctx, remaining, child)
 }
 
-// withCLIPullPublication uses the ordinary DSN, but not the ordinary pool:
-// an idle holder must never reserve a slot needed by unrelated ordinary reads.
-// No publication scope is exported, since the CLI is a separate session.
+// withCLIPullPublication holds a lease from the ordinary pool until the child exits.
+// The child has its own SQL session and must not inherit our publication scope.
+// No other checkout from this pool is required while the lease is held.
 func (s *DoltStore) withCLIPullPublication(ctx context.Context, timeout time.Duration, child func(context.Context) error) error {
-	db, err := sql.Open("mysql", s.connStr)
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return publicationLockError{fmt.Errorf("open CLI publication holder: %w", err)}
+		return publicationLockError{fmt.Errorf("lease CLI publication connection: %w", err)}
 	}
-	defer db.Close()
-	return runCLIPullPublication(ctx, db, timeout, child)
-}
-
-func runCLIPullPublication(ctx context.Context, db *sql.DB, timeout time.Duration, child func(context.Context) error) error {
-	conn, err := db.Conn(ctx)
+	_, unlock, err := s.lockPublicationOnConn(ctx, conn)
 	if err != nil {
-		return publicationLockError{fmt.Errorf("connect CLI publication holder: %w", err)}
-	}
-	defer conn.Close()
-	unlock, err := schema.AcquirePublicationLock(ctx, conn)
-	if err != nil {
-		return publicationLockError{err}
+		return err
 	}
 	defer unlock()
 	if timeout > 0 {

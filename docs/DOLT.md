@@ -546,11 +546,13 @@ lookup unfenced. SQL pulls take the fence on the long-timeout session for
 the transfer, its transaction and any in-transaction conflict resolution.
 Peer conflict inspection then uses the ordinary pool; the best-effort
 last-sync update takes its own fence on its own ordinary session. CLI pulls
-use a separate SQL connection (not a slot in the ordinary pool) to hold
-the fence during the context-bound child. The main CLI route charges the
-unfenced S3 lookup to its existing five-minute budget but excludes the
-holder acquisition wait; the peer route retains only the caller's
-deadline. If the holder's connection drops during the child, the fence
+lease one connection from bd's ordinary pool to hold the fence for the
+duration of the context-bound child. Same-process callers wait for a pool
+slot as with other fenced work; no extra server connection is opened for
+the holder. The main CLI route charges the unfenced S3 lookup to its
+existing five-minute budget but excludes both the pool lease wait and the
+lock acquisition wait; the peer route retains only the caller's
+deadline. If the leased session drops during the child, the fence
 lapses for the rest of that child run. Linux also kills the child on parent
 death; on other platforms, abrupt parent death can leave the child running
 after the fence is released. Other writers may run between fenced sections.

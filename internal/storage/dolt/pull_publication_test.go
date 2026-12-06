@@ -6,7 +6,9 @@ import (
 	"database/sql/driver"
 	"errors"
 	"net"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -252,51 +254,89 @@ func expectPeerLastSyncFence(mock sqlmock.Sqlmock) {
 }
 
 func TestPullTransferDoesNotReserveOrdinaryPool(t *testing.T) {
-	for _, cli := range []bool{false, true} {
-		t.Run(map[bool]string{false: "SQL", true: "CLI"}[cli], func(t *testing.T) {
-			ordinary, ordinaryMock, err := sqlmock.New()
-			require.NoError(t, err)
-			defer ordinary.Close()
-			ordinary.SetMaxOpenConns(1)
-			holder, holderMock, err := sqlmock.New()
-			require.NoError(t, err)
-			defer holder.Close()
-			holder.SetMaxOpenConns(1)
-			s := &DoltStore{db: ordinary}
-			lock := schema.MigrationLockName("beads")
-			holderMock.ExpectQuery(`SELECT DATABASE\(\)`).WillReturnRows(sqlmock.NewRows([]string{"database"}).AddRow("beads"))
-			const delay = 150 * time.Millisecond
-			holderMock.ExpectQuery(`SELECT GET_LOCK\(\?, \?\)`).WithArgs(lock, 5).
-				WillDelayFor(delay).WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(1))
-			holderMock.ExpectQuery(`SELECT RELEASE_LOCK\(\?\)`).WithArgs(lock).WillReturnRows(sqlmock.NewRows([]string{"released"}).AddRow(1))
-			ordinaryMock.ExpectQuery("SELECT 1").WillReturnRows(sqlmock.NewRows([]string{"one"}).AddRow(1))
-			read := func(ctx context.Context) error {
-				readCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-				defer cancel()
-				var one int
-				require.NoError(t, ordinary.QueryRowContext(readCtx, "SELECT 1").Scan(&one))
-				require.Equal(t, 1, one)
-				if cli {
-					require.Nil(t, ctx.Value(publicationScopeKey{}))
-				}
-				return nil
-			}
-			if cli {
-				const timeout = 100 * time.Millisecond
-				require.NoError(t, runCLIPullPublication(t.Context(), holder, timeout, func(ctx context.Context) error {
-					deadline, ok := ctx.Deadline()
-					require.True(t, ok)
-					require.Positive(t, time.Until(deadline))
-					require.NoError(t, ctx.Err(), "lock wait longer than child timeout must not consume it")
-					return read(ctx)
-				}))
-			} else {
-				require.NoError(t, s.runPullPublication(t.Context(), holder, read))
-			}
-			require.NoError(t, ordinaryMock.ExpectationsWereMet())
-			require.NoError(t, holderMock.ExpectationsWereMet())
-		})
-	}
+	ordinary, ordinaryMock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer ordinary.Close()
+	ordinary.SetMaxOpenConns(1)
+	holder, holderMock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer holder.Close()
+	holder.SetMaxOpenConns(1)
+	s := &DoltStore{db: ordinary}
+	expectCLILease(holderMock)
+	ordinaryMock.ExpectQuery("SELECT 1").WillReturnRows(sqlmock.NewRows([]string{"one"}).AddRow(1))
+	require.NoError(t, s.runPullPublication(t.Context(), holder, func(context.Context) error {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		var one int
+		require.NoError(t, ordinary.QueryRowContext(ctx, "SELECT 1").Scan(&one))
+		require.Equal(t, 1, one)
+		return nil
+	}))
+	require.NoError(t, ordinaryMock.ExpectationsWereMet())
+	require.NoError(t, holderMock.ExpectationsWereMet())
+}
+
+func expectCLILease(mock sqlmock.Sqlmock) {
+	lock := schema.MigrationLockName("beads")
+	mock.ExpectQuery(`SELECT DATABASE\(\)`).WillReturnRows(sqlmock.NewRows([]string{"database"}).AddRow("beads"))
+	mock.ExpectQuery(`SELECT GET_LOCK\(\?, \?\)`).WithArgs(lock, 5).WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(1))
+	mock.ExpectQuery(`SELECT RELEASE_LOCK\(\?\)`).WithArgs(lock).WillReturnRows(sqlmock.NewRows([]string{"released"}).AddRow(1))
+}
+
+func TestCLIPullOrdinaryLeaseReadWaitsThenProgresses(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	s := &DoltStore{db: db, connStr: "invalid DSN"}
+	expectCLILease(mock)
+	mock.ExpectQuery("SELECT 1").WillReturnRows(sqlmock.NewRows([]string{"one"}).AddRow(1))
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	readDone := make(chan error, 1)
+	require.NoError(t, s.withCLIPullPublication(ctx, 0, func(childCtx context.Context) error {
+		require.Nil(t, childCtx.Value(publicationScopeKey{}))
+		go func() {
+			var one int
+			readDone <- db.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+		}()
+		require.Eventually(t, func() bool { return db.Stats().WaitCount == 1 }, time.Second, time.Millisecond)
+		select {
+		case err := <-readDone:
+			t.Fatalf("read completed before child exit: %v", err)
+		default:
+		}
+		return nil
+	}))
+	require.NoError(t, <-readDone)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCLIPeerPostChildUsesOrdinaryPool(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	dir := t.TempDir()
+	// Route through the actual peer CLI path; the fake child reports a conflict.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "dolt"), []byte("#!/bin/sh\ncase \"$1\" in\nremote) echo 'origin git://example.invalid/peer';;\npull) exit 1;;\n*) exit 2;;\nesac\n"), 0700))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	s := &DoltStore{db: db, dbPath: dir, connStr: "invalid DSN", branch: "main", readOnly: true}
+	mock.ExpectQuery(`SELECT name, url FROM dolt_remotes`).WillReturnRows(sqlmock.NewRows([]string{"name", "url"}).AddRow("origin", "git://example.invalid/peer"))
+	mock.ExpectQuery(`SELECT name, remote_url, username, password_encrypted, sovereignty, last_sync, created_at, updated_at FROM federation_peers WHERE name = \?`).
+		WithArgs("origin").WillReturnRows(sqlmock.NewRows([]string{"name", "remote_url", "username", "password_encrypted", "sovereignty", "last_sync", "created_at", "updated_at"}).
+		AddRow("origin", "git://example.invalid/peer", nil, nil, "T2", nil, time.Now(), time.Now()))
+	expectCLILease(mock)
+	mock.ExpectQuery("SELECT `table`, num_conflicts FROM dolt_conflicts").
+		WillReturnRows(sqlmock.NewRows([]string{"table", "num_conflicts"}).AddRow("issues", 1))
+	expectPeerLastSyncFence(mock)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	conflicts, err := s.PullFrom(ctx, "origin")
+	require.NoError(t, err)
+	require.Equal(t, []storage.Conflict{{Field: "issues"}}, conflicts)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestPeerPostPullWriteAcquiresOwnFenceAfterTransferSessionLoss(t *testing.T) {
@@ -326,32 +366,55 @@ func TestPeerPostPullWriteAcquiresOwnFenceAfterTransferSessionLoss(t *testing.T)
 	require.NoError(t, longMock.ExpectationsWereMet())
 }
 
-func TestMainCLIPullBudgetChargesLookupButNotLockWait(t *testing.T) {
-	const budget = time.Second
-	const lookupDelay = 100 * time.Millisecond
-	const lockDelay = 200 * time.Millisecond
-	var lookupDeadline time.Time
-	err := runMainCLIPullBudget(t.Context(), budget, func(ctx context.Context) {
-		var ok bool
-		lookupDeadline, ok = ctx.Deadline()
-		require.True(t, ok)
+func TestMainCLIPullBudgetChargesLookupButNotLeaseOrLockWait(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	s := &DoltStore{db: db}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	lease, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer lease.Close()
+	const budget = 200 * time.Millisecond
+	const lookupDelay = 50 * time.Millisecond
+	const waitDelay = 250 * time.Millisecond
+	lock := schema.MigrationLockName("beads")
+	mock.ExpectQuery(`SELECT DATABASE\(\)`).WillReturnRows(sqlmock.NewRows([]string{"database"}).AddRow("beads"))
+	mock.ExpectQuery(`SELECT GET_LOCK\(\?, \?\)`).WithArgs(lock, 5).
+		WillDelayFor(waitDelay).WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(1))
+	mock.ExpectQuery(`SELECT RELEASE_LOCK\(\?\)`).WithArgs(lock).WillReturnRows(sqlmock.NewRows([]string{"released"}).AddRow(1))
+	released := make(chan error, 1)
+	go func() {
+		for db.Stats().WaitCount == 0 && ctx.Err() == nil {
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(waitDelay)
+		released <- lease.Close()
+	}()
+	var lookupDeadline, acquisitionStart time.Time
+	var remainingAtAcquisition time.Duration
+	err = runMainCLIPullBudget(ctx, budget, func(ctx context.Context) {
+		lookupDeadline, _ = ctx.Deadline()
 		time.Sleep(lookupDelay)
 	}, func(ctx context.Context, remaining time.Duration, child func(context.Context) error) error {
-		require.LessOrEqual(t, remaining, budget-lookupDelay)
-		start := time.Now()
-		time.Sleep(lockDelay)
-		waited := time.Since(start)
-		childCtx, cancel := context.WithTimeout(ctx, remaining)
-		defer cancel()
-		deadline, ok := childCtx.Deadline()
-		require.True(t, ok)
-		require.WithinDuration(t, lookupDeadline.Add(waited), deadline, 25*time.Millisecond)
-		return child(childCtx)
+		acquisitionStart = time.Now()
+		remainingAtAcquisition = remaining
+		return s.withCLIPullPublication(ctx, remaining, child)
 	}, func(ctx context.Context) error {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
 		require.NoError(t, ctx.Err())
+		require.LessOrEqual(t, remainingAtAcquisition, budget-lookupDelay)
+		require.WithinDuration(t, lookupDeadline, acquisitionStart.Add(remainingAtAcquisition), 25*time.Millisecond)
+		require.GreaterOrEqual(t, time.Since(acquisitionStart), 2*waitDelay)
+		require.WithinDuration(t, time.Now().Add(remainingAtAcquisition), deadline, 25*time.Millisecond)
 		return nil
 	})
 	require.NoError(t, err)
+	require.NoError(t, <-released)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestMainCLIPullExpiredLookupDoesNotAcquireOrLaunch(t *testing.T) {
