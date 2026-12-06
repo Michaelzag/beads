@@ -11,6 +11,7 @@ import (
 
 	"github.com/steveyegge/beads/internal/storage"
 	"github.com/steveyegge/beads/internal/storage/issueops"
+	"github.com/steveyegge/beads/internal/storage/schema"
 	"github.com/steveyegge/beads/internal/storage/versioncontrolops"
 )
 
@@ -37,7 +38,17 @@ func (s *EmbeddedDoltStore) withDBConn(ctx context.Context, fn func(db versionco
 		s.cleanGitRemoteCacheGarbage()
 	}()
 
-	return fn(db)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn(conn)
 }
 
 func (s *EmbeddedDoltStore) Commit(ctx context.Context, message string) error {
@@ -167,6 +178,30 @@ func (s *EmbeddedDoltStore) Merge(ctx context.Context, branch string) ([]storage
 	err := s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
 		var err error
 		conflicts, err = versioncontrolops.Merge(ctx, db, branch, commitAuthor)
+		return err
+	})
+	return conflicts, err
+}
+
+// MergeWithStrategy resolves and publishes on the same pinned embedded session.
+func (s *EmbeddedDoltStore) MergeWithStrategy(ctx context.Context, branch, strategy string) ([]storage.Conflict, error) {
+	var conflicts []storage.Conflict
+	err := s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+		var err error
+		conflicts, err = versioncontrolops.Merge(ctx, db, branch, commitAuthor)
+		if err != nil || len(conflicts) == 0 || strategy == "" {
+			return err
+		}
+		for _, conflict := range conflicts {
+			table := conflict.Field
+			if table == "" {
+				table = "issues"
+			}
+			if err := versioncontrolops.ResolveConflicts(ctx, db, table, strategy); err != nil {
+				return err
+			}
+		}
+		_, err = db.ExecContext(ctx, "CALL DOLT_COMMIT('-Am', ?)", fmt.Sprintf("Resolve conflicts from %s using %s strategy", branch, strategy))
 		return err
 	})
 	return conflicts, err

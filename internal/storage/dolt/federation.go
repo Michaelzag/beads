@@ -2,11 +2,10 @@ package dolt
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/steveyegge/beads/internal/config"
@@ -54,50 +53,40 @@ func (s *DoltStore) pushRefToPeer(ctx context.Context, peer string, refspec stri
 
 // PullFrom pulls changes from a specific peer remote.
 // If credentials are stored for this peer, they are used automatically.
-// For git-protocol remotes, uses CLI `dolt pull` to avoid MySQL connection timeouts.
+// Remotes requiring CLI routing are refused: a subprocess cannot own the SQL publication fence.
 // Returns any merge conflicts if present.
 func (s *DoltStore) PullFrom(ctx context.Context, peer string) ([]storage.Conflict, error) {
-	// GH#2474: Auto-commit pending changes before pull to prevent
-	// "cannot merge with uncommitted changes" errors.
-	if !s.readOnly {
-		if err := s.Commit(ctx, "auto-commit before pull"); err != nil {
-			if !isDoltNothingToCommit(err) {
-				return nil, fmt.Errorf("failed to commit pending changes before pull: %w", err)
-			}
-		}
-	}
-
 	var conflicts []storage.Conflict
-	if s.isPeerGitProtocolRemote(ctx, peer) {
-		err := s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
-			if pullErr := s.doltCLIPullFromPeer(ctx, peer, creds); pullErr != nil {
-				c, conflictErr := s.GetConflicts(ctx)
-				if conflictErr == nil && len(c) > 0 {
-					conflicts = c
-					return nil
-				}
-				return fmt.Errorf("failed to pull from peer %s: %w", peer, pullErr)
-			}
-			return nil
-		})
-		return conflicts, err
-	}
+	gitProtocol := s.isPeerGitProtocolRemote(ctx, peer)
 	err := s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
-		// Credential CLI routing: mirrors git-protocol peer pull path.
-		if s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
-			if pullErr := s.doltCLIPullFromPeer(ctx, peer, creds); pullErr != nil {
-				c, conflictErr := s.GetConflicts(ctx)
-				if conflictErr == nil && len(c) > 0 {
-					conflicts = c
-					return nil
-				}
-				return fmt.Errorf("failed to pull from peer %s: %w", peer, pullErr)
-			}
-			return nil
+		if gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
+			return s.doltCLIPullFromPeer(ctx, peer, creds)
 		}
 		return withEnvCredentials(creds, func() error {
-			if pullErr := s.execWithLongTimeout(ctx, "CALL DOLT_PULL(?)", peer); pullErr != nil {
-				c, conflictErr := s.GetConflicts(ctx)
+			ctx, unlock, err := s.lockPublication(ctx)
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
+			if !s.readOnly {
+				if err := s.Commit(ctx, "auto-commit before pull"); err != nil && !isDoltNothingToCommit(err) {
+					return fmt.Errorf("failed to commit pending changes before pull: %w", err)
+				}
+			}
+			tx, err := conn.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			_, pullErr := tx.ExecContext(ctx, "CALL DOLT_PULL(?)", peer)
+			if pullErr == nil {
+				pullErr = tx.Commit()
+			} else {
+				_ = tx.Rollback()
+			}
+			if pullErr != nil {
+				c, conflictErr := versioncontrolops.GetConflicts(ctx, conn)
 				if conflictErr == nil && len(c) > 0 {
 					conflicts = c
 					return nil
@@ -112,7 +101,7 @@ func (s *DoltStore) PullFrom(ctx context.Context, peer string) ([]storage.Confli
 
 // Fetch fetches refs from a peer without merging.
 // If credentials are stored for this peer, they are used automatically.
-// For git-protocol remotes, uses CLI `dolt fetch` to avoid MySQL connection timeouts.
+// Remotes requiring CLI routing are refused because fetch updates local tracking refs.
 func (s *DoltStore) Fetch(ctx context.Context, peer string) error {
 	if s.isPeerGitProtocolRemote(ctx, peer) {
 		return s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
@@ -217,7 +206,12 @@ func (s *DoltStore) migrateServerRootRemotes(cliDir string) []storage.RemoteInfo
 
 // RemoveRemote removes a configured remote.
 func (s *DoltStore) RemoveRemote(ctx context.Context, name string) error {
-	return versioncontrolops.RemoveRemote(ctx, s.db, name)
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return versioncontrolops.RemoveRemote(ctx, ctx.Value(publicationScopeKey{}).(publicationScope).conn, name)
 }
 
 // SyncStatus returns the sync status with a peer.
@@ -381,20 +375,18 @@ func (s *DoltStore) filteredPushToPeer(ctx context.Context, peer string, exclude
 	gitProtocol := s.isPeerGitProtocolRemote(ctx, peer)
 	return s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
 		if gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
-			return s.publishFilteredBranch(ctx, excludeTypes, func(refspec string) error {
-				return s.doltCLIPushRefToPeer(ctx, peer, refspec, creds)
-			})
+			return s.doltCLIPushRefToPeer(ctx, peer, s.branch, creds)
 		}
 		return withEnvCredentials(creds, func() error {
-			return s.publishFilteredBranch(ctx, excludeTypes, func(refspec string) error {
-				return s.execWithLongTimeout(ctx, "CALL DOLT_PUSH(?, ?)", peer, refspec)
+			return s.publishFilteredBranch(ctx, excludeTypes, func(conn *sql.Conn, refspec string) error {
+				_, err := conn.ExecContext(ctx, "CALL DOLT_PUSH(?, ?)", peer, refspec)
+				return err
 			})
 		})
 	})
 }
 
-func (s *DoltStore) publishFilteredBranch(ctx context.Context, excludeTypes []string, push func(string) error) error {
-
+func (s *DoltStore) publishFilteredBranch(ctx context.Context, excludeTypes []string, push func(*sql.Conn, string) error) error {
 	// Pin a single connection for session-scoped branch operations.
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -488,7 +480,7 @@ func (s *DoltStore) publishFilteredBranch(ctx context.Context, excludeTypes []st
 
 	// Push staging branch to peer, mapped to the peer's expected branch name.
 	refspec := federationStagingBranch + ":" + s.branch
-	return push(refspec)
+	return push(conn, refspec)
 }
 
 // isPeerGitProtocolRemote checks whether a specific peer remote URL uses the git wire
@@ -516,33 +508,17 @@ func (s *DoltStore) isPeerGitProtocolRemote(ctx context.Context, peer string) bo
 	return false
 }
 
-// doltCLIPushToPeer shells out to `dolt push` for a specific peer remote.
-// Used for git-protocol remotes where CALL DOLT_PUSH times out through the SQL connection.
-// Credentials are set on the subprocess environment only via cmd.Env.
+// doltCLIPushToPeer refuses subprocess publication of local tracking refs.
 func (s *DoltStore) doltCLIPushToPeer(ctx context.Context, peer string, creds *remoteCredentials) error {
 	return s.doltCLIPushRefToPeer(ctx, peer, s.branch, creds)
 }
 
-// doltCLIPushRefToPeer shells out to `dolt push` with a specific refspec.
-// The refspec can be a branch name or a "local:remote" mapping.
+// doltCLIPushRefToPeer refuses a subprocess that cannot own the publication fence.
 func (s *DoltStore) doltCLIPushRefToPeer(ctx context.Context, peer string, refspec string, creds *remoteCredentials) error {
-	if err := s.prePushFSCK(ctx); err != nil {
-		return err
-	}
-	cmd := exec.CommandContext(ctx, "dolt", "push", peer, refspec) // #nosec G204 -- fixed command with validated peer/refspec
-	cmd.Dir = s.CLIDir()
-	creds.applyToCmd(cmd)
-	applyNoGitHooksToCmd(cmd) // GH#3724
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to push to peer %s: %s: %w", peer, strings.TrimSpace(string(out)), err)
-	}
-	return nil
+	return fmt.Errorf("CLI push to peer %s is unavailable: cannot guarantee the database publication lock for a separate process", peer)
 }
 
-// doltCLIPullFromPeer shells out to `dolt pull` for a specific peer remote.
-// Used for git-protocol remotes where CALL DOLT_PULL times out through the SQL connection.
-// Credentials are set on the subprocess environment only via cmd.Env.
+// doltCLIPullFromPeer refuses a subprocess that cannot own the publication fence.
 func (s *DoltStore) doltCLIPullFromPeer(ctx context.Context, peer string, creds *remoteCredentials) error {
 	// A separate process can outlive this process or its SQL session and
 	// continue mutating after the server has released the named lock.
@@ -550,18 +526,9 @@ func (s *DoltStore) doltCLIPullFromPeer(ctx context.Context, peer string, creds 
 	return fmt.Errorf("CLI pull from peer %s is unavailable: cannot guarantee the database publication lock for a separate process", peer)
 }
 
-// doltCLIFetchFromPeer shells out to `dolt fetch` for a specific peer remote.
-// Used for git-protocol remotes where CALL DOLT_FETCH times out through the SQL connection.
-// Credentials are set on the subprocess environment only via cmd.Env.
+// doltCLIFetchFromPeer refuses a subprocess that updates local tracking refs.
 func (s *DoltStore) doltCLIFetchFromPeer(ctx context.Context, peer string, creds *remoteCredentials) error {
-	cmd := exec.CommandContext(ctx, "dolt", "fetch", peer) // #nosec G204 -- fixed command with validated peer
-	cmd.Dir = s.CLIDir()
-	creds.applyToCmd(cmd)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("failed to fetch from peer %s: %s: %w", peer, strings.TrimSpace(string(out)), err)
-	}
-	return nil
+	return fmt.Errorf("CLI fetch from peer %s is unavailable: cannot guarantee the database publication lock for a separate process", peer)
 }
 
 // SyncResult is an alias for storage.SyncResult.

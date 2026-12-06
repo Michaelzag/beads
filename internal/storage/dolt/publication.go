@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 
+	"github.com/steveyegge/beads/internal/storage"
 	"github.com/steveyegge/beads/internal/storage/schema"
 )
 
@@ -52,4 +53,28 @@ func (s *DoltStore) beginPublicationTx(ctx context.Context) (*sql.Tx, func(), er
 		_ = tx.Rollback()
 		unlock()
 	}, nil
+}
+
+// MergeWithStrategy keeps merge, resolution, and the resolution commit on
+// the same session. An unresolved merge retains the existing conflict report.
+func (s *DoltStore) MergeWithStrategy(ctx context.Context, branch, strategy string) ([]storage.Conflict, error) {
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	conflicts, err := s.Merge(ctx, branch)
+	if err != nil || len(conflicts) == 0 || strategy == "" {
+		return conflicts, err
+	}
+	for _, conflict := range conflicts {
+		table := conflict.Field
+		if table == "" {
+			table = "issues"
+		}
+		if err := s.ResolveConflicts(ctx, table, strategy); err != nil {
+			return conflicts, fmt.Errorf("resolve conflicts: %w", err)
+		}
+	}
+	return conflicts, s.Commit(ctx, fmt.Sprintf("Resolve conflicts from %s using %s strategy", branch, strategy))
 }

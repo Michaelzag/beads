@@ -761,7 +761,12 @@ func (s *DoltStore) RestoreDatabase(ctx context.Context, dir string, force bool)
 	if err != nil {
 		return err
 	}
-	return versioncontrolops.BackupRestore(ctx, s.db, backupURL, s.database, force)
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return versioncontrolops.BackupRestore(ctx, ctx.Value(publicationScopeKey{}).(publicationScope).conn, backupURL, s.database, force)
 }
 
 // QueryContext wraps s.db.QueryContext with retry for transient errors.
@@ -1283,16 +1288,12 @@ func (s *DoltStore) execWithLongTimeout(ctx context.Context, query string, args 
 		return err
 	}
 	defer conn.Close()
-	// Push and fetch transfer refs, not the local working/staged roots.
-	// A filtered federation push already holds the publication fence while
-	// its staging branch remains alive, so never reacquire it for push.
-	if strings.HasPrefix(query, "CALL DOLT_PULL(") {
-		unlock, err := schema.AcquirePublicationLock(ctx, conn)
-		if err != nil {
-			return err
-		}
-		defer unlock()
+	// Push and fetch update local remote-tracking refs as well as pull.
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return err
 	}
+	defer unlock()
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
@@ -1319,8 +1320,17 @@ func (s *DoltStore) execWithLongTimeoutNoTx(ctx context.Context, query string, a
 		return fmt.Errorf("failed to open long-timeout connection: %w", err)
 	}
 	defer db.Close()
-	db.SetMaxOpenConns(1)
-	_, err = db.ExecContext(ctx, query, args...)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	unlock, err := schema.AcquirePublicationLock(ctx, conn)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = conn.ExecContext(ctx, query, args...)
 	return err
 }
 
@@ -1640,12 +1650,12 @@ func (s *DoltStore) CLIDir() string {
 // DoltGC runs Dolt garbage collection to reclaim disk space.
 // Pins a single connection to avoid session state loss on pooled *sql.DB.
 func (s *DoltStore) DoltGC(ctx context.Context) error {
-	conn, err := s.db.Conn(ctx)
+	ctx, unlock, err := s.lockPublication(ctx)
 	if err != nil {
-		return fmt.Errorf("acquire connection for gc: %w", err)
+		return err
 	}
-	defer conn.Close()
-	return versioncontrolops.DoltGC(ctx, conn)
+	defer unlock()
+	return versioncontrolops.DoltGC(ctx, ctx.Value(publicationScopeKey{}).(publicationScope).conn)
 }
 
 // Flatten squashes all Dolt commit history into a single commit.
@@ -2062,38 +2072,13 @@ func fsckCouldNotOpen(output string) bool {
 	}
 }
 
-// doltCLIPush shells out to `dolt push` from the database directory.
-// Used for git-protocol remotes where CALL DOLT_PUSH times out through the SQL connection.
-// If creds is non-nil, credentials are set on the subprocess environment only,
-// avoiding process-wide env var races with concurrent goroutines.
+// doltCLIPush refuses a subprocess that could update local tracking refs
+// after its owning SQL session has released the publication lock.
 func (s *DoltStore) doltCLIPush(ctx context.Context, remote string, force bool, creds *remoteCredentials) error {
-	if err := s.prePushFSCK(ctx); err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(ctx, cliExecTimeout)
-	defer cancel()
-	args := []string{"push"}
-	if force {
-		args = append(args, "--force")
-	}
-	args = append(args, remote, s.branch)
-	cmd := exec.CommandContext(ctx, "dolt", args...) // #nosec G204 -- fixed command with validated remote/branch
-	cmd.Dir = s.CLIDir()
-	creds.applyToCmd(cmd)
-	if s.isS3Remote(ctx, remote) {
-		applyS3ChecksumEnvToCmd(cmd)
-	}
-	applyNoGitHooksToCmd(cmd) // GH#3724
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("dolt push failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
+	return fmt.Errorf("CLI push to %s is unavailable: cannot guarantee the database publication lock for a separate process", remote)
 }
 
-// doltCLIPull shells out to `dolt pull` from the database directory.
-// Used for git-protocol remotes where CALL DOLT_PULL times out through the SQL connection.
-// If creds is non-nil, credentials are set on the subprocess environment only.
+// doltCLIPull refuses a subprocess that cannot own the SQL publication fence.
 func (s *DoltStore) doltCLIPull(ctx context.Context, remote string, creds *remoteCredentials) error {
 	// A separate process can outlive this process or its SQL session and
 	// continue mutating after the server releases the named lock.
@@ -2197,7 +2182,7 @@ func (s *DoltStore) pushToRemote(ctx context.Context, remote string, force bool)
 
 // Pull pulls changes from the remote.
 // Passes branch explicitly to avoid "did not specify a branch" errors.
-// For git-protocol remotes (SSH, git+https://, git://), uses CLI `dolt pull` to avoid MySQL connection timeouts.
+// Remotes requiring CLI routing are refused because the subprocess cannot own the publication fence.
 // For non-SSH Hosted Dolt (remoteUser set), uses CALL DOLT_PULL with --user authentication.
 //
 // If the pull results in merge conflicts on the metadata table only (e.g., from
@@ -2227,41 +2212,9 @@ func (s *DoltStore) pullFromRemote(ctx context.Context, remote string) (retErr e
 	)
 	defer func() { endSpan(span, retErr) }()
 
-	// GH#2474: Auto-commit pending changes before pull to prevent
-	// "cannot merge with uncommitted changes" errors. Store initialization
-	// (schema init, molecule loading, metadata writes) can dirty the working
-	// set before the user's pull command runs.
-	if !s.readOnly {
-		if err := s.Commit(ctx, "auto-commit before pull"); err != nil {
-			// "nothing to commit" is fine — working set is already clean
-			if !isDoltNothingToCommit(err) {
-				return fmt.Errorf("failed to commit pending changes before pull: %w", err)
-			}
-		}
-	}
-
 	creds := s.credentialsForRemote(remote)
-	// Git-protocol remotes: use CLI to avoid MySQL connection timeout during transfer.
-	// Must check before remoteUser — Hosted Dolt SSH remotes have remoteUser set
-	// but still need CLI to avoid SQL connection timeout.
-	// Credentials are passed directly to the subprocess via cmd.Env.
-	if s.isGitProtocolRemote(ctx, remote) {
-		if err := s.doltCLIPull(ctx, remote, creds); err != nil {
-			return err
-		}
-		return nil
-	}
-	// Credential CLI routing: mirrors git-protocol path.
-	// Skips pullWithAutoResolve (consistent with git-protocol Pull — CLI manages its
-	// own connections and conflict handling).
-	if s.shouldUseCLIForCredentials(ctx, remote, creds) {
-		if err := s.doltCLIPull(ctx, remote, creds); err != nil {
-			return err
-		}
-		return nil
-	}
-	// Cloud auth CLI routing (GH#6).
-	if s.shouldUseCLIForCloudAuth(remote) {
+	// Refuse before auto-committing any pending changes.
+	if s.isGitProtocolRemote(ctx, remote) || s.shouldUseCLIForCredentials(ctx, remote, creds) || s.shouldUseCLIForCloudAuth(remote) {
 		return s.doltCLIPull(ctx, remote, creds)
 	}
 	if s.remoteUser != "" && remote == s.remote {
@@ -2313,6 +2266,13 @@ func (s *DoltStore) pullWithAutoResolve(ctx context.Context, query string, args 
 		return err
 	}
 	defer unlock()
+	// Commit pre-existing changes on this same pinned session before pulling.
+	ctx = context.WithValue(ctx, publicationScopeKey{}, publicationScope{s, conn})
+	if !s.readOnly {
+		if err := s.Commit(ctx, "auto-commit before pull"); err != nil && !isDoltNothingToCommit(err) {
+			return fmt.Errorf("failed to commit pending changes before pull: %w", err)
+		}
+	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
@@ -2426,12 +2386,12 @@ func (s *DoltStore) Branch(ctx context.Context, name string) (retErr error) {
 		)...),
 	)
 	defer func() { endSpan(span, retErr) }()
-	conn, err := s.db.Conn(ctx)
+	ctx, unlock, err := s.lockPublication(ctx)
 	if err != nil {
-		return fmt.Errorf("acquire connection for branch: %w", err)
+		return err
 	}
-	defer conn.Close()
-	return versioncontrolops.CreateBranch(ctx, conn, name)
+	defer unlock()
+	return versioncontrolops.CreateBranch(ctx, ctx.Value(publicationScopeKey{}).(publicationScope).conn, name)
 }
 
 // Checkout switches to the specified branch
@@ -2487,7 +2447,12 @@ func (s *DoltStore) CurrentBranch(ctx context.Context) (string, error) {
 
 // DeleteBranch deletes a branch (used to clean up import branches)
 func (s *DoltStore) DeleteBranch(ctx context.Context, branch string) error {
-	return versioncontrolops.DeleteBranch(ctx, s.db, branch)
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return versioncontrolops.DeleteBranch(ctx, ctx.Value(publicationScopeKey{}).(publicationScope).conn, branch)
 }
 
 // Log returns recent commit history
@@ -2521,7 +2486,12 @@ func (s *DoltStore) HasRemote(ctx context.Context, name string) (bool, error) {
 
 // AddRemote adds a Dolt remote
 func (s *DoltStore) AddRemote(ctx context.Context, name, url string) error {
-	_, err := s.db.ExecContext(ctx, "CALL DOLT_REMOTE('add', ?, ?)", name, url)
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, err = ctx.Value(publicationScopeKey{}).(publicationScope).conn.ExecContext(ctx, "CALL DOLT_REMOTE('add', ?, ?)", name, url)
 	if err != nil {
 		return fmt.Errorf("failed to add remote %s: %w", name, err)
 	}
