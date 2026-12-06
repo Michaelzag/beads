@@ -313,20 +313,38 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	unknown := map[string]any{"status": "unknown"}
 	assertResult(admissionWithKey(keyFile, holder, "read", stale, "--readonly"), unknown)
 
-	// Exact claim, then readback of the committed receipt.
-	assertResult(admission(holder, "apply", claimJSON), settled(claim, "acquired"))
-	assertResult(admission(holder, "read", claimJSON, "--readonly"), settled(claim, "acquired"))
-	assertResult(admission(holder, "apply", claimJSON), settled(claim, "acquired"))
+	// Exact claim, then readback of the committed receipt. An acquired
+	// receipt holds the holder lineage that show reports for the claimed item.
+	lineage, _ := w.showJSON(id)["holder_lineage"].(string)
+	if lineage == "" {
+		t.Fatalf("show --json reported no holder lineage for %s", id)
+	}
+	acquired := settled(claim, "acquired")
+	acquired["receipt"].(map[string]any)["holder_lineage"] = lineage
+	assertResult(admission(holder, "apply", claimJSON), acquired)
+	assertResult(admission(holder, "read", claimJSON, "--readonly"), acquired)
+	assertResult(admission(holder, "apply", claimJSON), acquired)
 	wrongSlugClaim := seatTestJSON(t, seatTestWith(claim, map[string]any{"assignee_slug": otherHolder}))
 	assertRefused("apply mismatched assignee_slug after committed claim", admission(otherHolder, "apply", wrongSlugClaim))
 	assertRefused("read mismatched assignee_slug after committed claim", admission(otherHolder, "read", wrongSlugClaim, "--readonly"))
 	assertRefused("read committed claim with mismatched actor", admission(otherHolder, "read", claimJSON, "--readonly"))
-	if issue := w.showJSON(id); issue["status"] != "in_progress" || issue["assignee"] != holder {
+	if issue := w.showJSON(id); issue["status"] != "in_progress" || issue["assignee"] != holder || issue["holder_lineage"] != lineage {
 		t.Fatalf("claimed issue = %v", issue)
 	}
 	if issue := w.showJSON(otherID); issue["status"] != "open" || issue["assignee"] != otherHolder {
 		t.Fatalf("unrelated issue changed by mismatched slug retry: %v", issue)
 	}
+
+	// Away and back to the same slug: the item is again the holder's and in
+	// progress, but its lineage no longer matches. Replay keeps the receipt.
+	w.run("update", id, "--assignee", otherHolder)
+	w.run("update", id, "--assignee", holder)
+	if issue := w.showJSON(id); issue["status"] != "in_progress" || issue["assignee"] != holder ||
+		issue["holder_lineage"] == lineage || !holderLineagePattern.MatchString(fmt.Sprint(issue["holder_lineage"])) {
+		t.Fatalf("issue after away and back = %v; want a new lineage, not %s", issue, lineage)
+	}
+	assertResult(admission(holder, "apply", claimJSON), acquired)
+	assertResult(admission(holder, "read", claimJSON, "--readonly"), acquired)
 
 	// An internal view returns only comparable digests, even when the issue
 	// is held by another seat. Only the guarded apply can settle a refusal.
@@ -419,7 +437,7 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 		t.Fatalf("guarded view reads changed Dolt HEAD or metadata: %+v -> %+v", before, after)
 	}
 
-	assertResult(admissionWithKey(keyFile, holder, "read", claimJSON, "--readonly"), settled(claim, "acquired"))
+	assertResult(admissionWithKey(keyFile, holder, "read", claimJSON, "--readonly"), acquired)
 	assertResult(admissionWithKey(keyFile, holder, "read", seatTestJSON(t, closeRead), "--readonly"), settled(closeRead, "closed"))
 	assertRefused("post-move read mismatched assignee_slug after committed claim", admissionWithKey(keyFile, otherHolder, "read", wrongSlugClaim, "--readonly"))
 	assertRefused("post-move read mismatched assignee_slug after committed close", admissionWithKey(keyFile, otherHolder, "read", wrongSlugCloseRead, "--readonly"))

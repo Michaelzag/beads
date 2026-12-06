@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/steveyegge/beads/internal/storage/domain"
+	"github.com/steveyegge/beads/internal/storage/issueops"
 	"github.com/steveyegge/beads/internal/types"
 )
 
@@ -401,6 +402,9 @@ func pickIssueTable(useWisps bool) string {
 	return "issues"
 }
 
+// insertIssueRow upserts the issue; an issues upsert keeps the stored holder
+// lineage only if the assignee is unchanged.
+//
 //nolint:gosec // G201: table is a hardcoded constant ("issues" or "wisps")
 func insertIssueRow(ctx context.Context, runner Runner, table string, issue *types.Issue) error {
 	_, err := runner.ExecContext(ctx, fmt.Sprintf(`
@@ -426,7 +430,7 @@ func insertIssueRow(ctx context.Context, runner Runner, table string, issue *typ
 			?, ?, ?
 		)
 		ON DUPLICATE KEY UPDATE
-			content_hash = VALUES(content_hash),
+			%scontent_hash = VALUES(content_hash),
 			title = VALUES(title),
 			description = VALUES(description),
 			design = VALUES(design),
@@ -444,7 +448,7 @@ func insertIssueRow(ctx context.Context, runner Runner, table string, issue *typ
 			source_repo = VALUES(source_repo),
 			close_reason = VALUES(close_reason),
 			metadata = VALUES(metadata)
-	`, table),
+	`, table, issueops.HolderLineageUpsertAssignment(table)),
 		issue.ID, issue.ContentHash, issue.Title, issue.Description, issue.Design, issue.AcceptanceCriteria, issue.Notes,
 		string(issue.Status), issue.Priority, string(issue.IssueType), nullString(issue.Assignee), nullIntPtr(issue.EstimatedMinutes),
 		issue.CreatedAt, issue.CreatedBy, issue.Owner, issue.UpdatedAt, issue.StartedAt, issue.ClosedAt, nullStringPtr(issue.ExternalRef), issue.SpecID,

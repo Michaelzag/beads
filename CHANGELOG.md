@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Each issue has a `holder_lineage`, a UUID the database replaces whenever the assignee changes, including away and back to the same assignee; other edits keep it. `bd show --json` reports it from the same row read as `status` and `assignee` (null for wisps), and an acquired seat claim receipt records the lineage its transaction saw. Schema migrations 0050 and 0051 add the column and its triggers.
+
 ### Fixed
 
 - `bd history` can read an already-running Dolt SQL server with a SELECT-only account. It skips command-level maintenance while reading revisions.

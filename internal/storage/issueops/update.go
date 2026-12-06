@@ -155,14 +155,15 @@ func UpdateIssueConditionalInTx(ctx context.Context, tx *sql.Tx, id string, upda
 
 // GetGuardedIssueInTx reads the exact issue ID from the table a conditional
 // update routes to, its outgoing dependencies and its guard token, all from
-// this transaction's snapshot.
+// this transaction's snapshot. An issue's holder lineage comes from the same
+// row read as its status and assignee.
 func GetGuardedIssueInTx(ctx context.Context, tx *sql.Tx, id string) (*storage.GuardedIssue, error) {
 	isWisp := IsActiveWispInTx(ctx, tx, id)
 	if err := rejectCrossTableIDInTx(ctx, tx, id, isWisp); err != nil {
 		return nil, err
 	}
 	issueTable, labelTable, _, _ := WispTableRouting(isWisp)
-	issue, err := getIssueFromTableInTx(ctx, tx, issueTable, labelTable, id)
+	issue, lineage, err := getIssueRowFromTableInTx(ctx, tx, issueTable, labelTable, id, !isWisp)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +178,7 @@ func GetGuardedIssueInTx(ctx context.Context, tx *sql.Tx, id string) (*storage.G
 	if err != nil {
 		return nil, err
 	}
-	return &storage.GuardedIssue{Issue: issue, Dependencies: deps, GuardToken: guard}, nil
+	return &storage.GuardedIssue{Issue: issue, Dependencies: deps, GuardToken: guard, HolderLineage: lineage}, nil
 }
 
 // rejectCrossTableIDInTx refuses an ID stored both as an issue and as a wisp.

@@ -81,11 +81,14 @@ type ConditionalUpdater interface {
 }
 
 // GuardedIssue is an issue, its outgoing dependencies and its guard token
-// ("" when none is set), all read from one transaction snapshot.
+// ("" when none is set), all read from one transaction snapshot. HolderLineage
+// is read in the same SELECT as the issue row; it is "" for a wisp or a row
+// without one.
 type GuardedIssue struct {
-	Issue        *types.Issue
-	Dependencies []*types.IssueWithDependencyMetadata
-	GuardToken   string
+	Issue         *types.Issue
+	Dependencies  []*types.IssueWithDependencyMetadata
+	GuardToken    string
+	HolderLineage string
 }
 
 // GuardedIssueReader reads the exact issue ID from the table a conditional

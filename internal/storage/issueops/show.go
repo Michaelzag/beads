@@ -81,10 +81,20 @@ func loadShowDetails(ctx context.Context, tx *sql.Tx, ids []string, details map[
 	in, args := buildSQLInClause(ids)
 	where := " WHERE i.id IN (" + in + ")"
 	issueFrom := " FROM " + issueTable + " i"
-	if err := scanShowRows(ctx, tx, "SELECT "+IssueSelectColumns+issueFrom+where, args, func(rows *sql.Rows) error {
-		issue, err := ScanIssueFrom(rows)
+	columns := IssueSelectColumns
+	// Each Scan overwrites lineage, which stays "" for wisps.
+	var lineage sql.NullString
+	var extra []any
+	if !isWisp {
+		// The lineage comes from the same row read as status and assignee.
+		columns += ", " + holderLineageColumn
+		extra = []any{&lineage}
+	}
+	if err := scanShowRows(ctx, tx, "SELECT "+columns+issueFrom+where, args, func(rows *sql.Rows) error {
+		issue, err := ScanIssueWithExtraFrom(rows, extra...)
 		if err == nil {
 			details[issue.ID].Issue = issue
+			details[issue.ID].HolderLineage = lineage.String
 		}
 		return err
 	}); err != nil {

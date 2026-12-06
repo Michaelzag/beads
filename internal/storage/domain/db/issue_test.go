@@ -15,6 +15,7 @@ func (s *testSuite) TestIssueSQLRepository() {
 		s.Run("RoundTripWithGet", s.issueInsertRoundTrip)
 		s.Run("RequiresExplicitID", s.issueInsertRequiresID)
 		s.Run("IdempotentOnDuplicateKey", s.issueInsertIdempotent)
+		s.Run("HolderLineageFollowsAssignee", s.issueInsertHolderLineage)
 		s.Run("RecordsCreatedEvent", s.issueInsertRecordsEvent)
 		s.Run("RoutesToWispsTable", s.issueInsertWispRouting)
 		s.Run("ComputesContentHashWhenMissing", s.issueInsertComputesHash)
@@ -134,6 +135,53 @@ func (s *testSuite) issueInsertIdempotent() {
 	s.Require().NoError(err)
 	s.Equal("v2", out.Title)
 	s.Equal("added on second pass", out.Description)
+}
+
+// issueInsertHolderLineage checks the upsert and update paths: the stored
+// holder lineage survives any change but an assignee change, including a
+// change away and back to the same assignee.
+func (s *testSuite) issueInsertHolderLineage() {
+	r := s.issueRepo()
+	in := newTestIssue("bd-test-lineage", "v1")
+	in.Assignee = "alice"
+	lineage := func() string {
+		var l sql.NullString
+		s.Require().NoError(s.db.QueryRowContext(s.Ctx(), "SELECT holder_lineage FROM issues WHERE id = ?", in.ID).Scan(&l))
+		s.Require().Regexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`, l.String)
+		return l.String
+	}
+	insert := func(assignee, title string) string {
+		in.Assignee, in.Title = assignee, title
+		s.Require().NoError(r.Insert(s.Ctx(), in, "tester", domain.InsertIssueOpts{}))
+		return lineage()
+	}
+	update := func(updates map[string]any) string {
+		s.Require().NoError(r.Update(s.Ctx(), in.ID, updates, "tester", domain.IssueTableOpts{}))
+		return lineage()
+	}
+
+	first := insert("alice", "v1")
+	s.Equal(first, insert("alice", "v2"), "a same-assignee upsert replaced the lineage")
+	away := insert("bob", "v3")
+	s.NotEqual(first, away)
+	back := insert("alice", "v4")
+	s.NotEqual(first, back)
+	s.NotEqual(away, back)
+	s.Equal(back, update(map[string]any{"title": "v5", "status": string(types.StatusInProgress)}))
+	s.Equal(back, update(map[string]any{"assignee": "alice", "notes": "same holder"}))
+	viaUpdate := update(map[string]any{"assignee": "bob"})
+	s.NotEqual(back, viaUpdate)
+	s.NotEqual(away, viaUpdate)
+
+	// Wisps have no lineage column; their upsert is unchanged.
+	wisp := newTestIssue("bd-test-lineage-wisp", "w1")
+	wisp.Assignee = "alice"
+	s.Require().NoError(r.Insert(s.Ctx(), wisp, "tester", domain.InsertIssueOpts{UseWispsTable: true}))
+	wisp.Assignee = "bob"
+	s.Require().NoError(r.Insert(s.Ctx(), wisp, "tester", domain.InsertIssueOpts{UseWispsTable: true}))
+	out, err := r.Get(s.Ctx(), wisp.ID, domain.IssueTableOpts{UseWispsTable: true})
+	s.Require().NoError(err)
+	s.Equal("bob", out.Assignee)
 }
 
 func (s *testSuite) issueInsertRecordsEvent() {

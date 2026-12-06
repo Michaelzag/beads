@@ -54,9 +54,14 @@ func columnNames(cols []columnInfo) []string {
 	return names
 }
 
+// issuesOnlyColumns are deliberately absent from wisps. holder_lineage backs
+// seat custody proofs; a wisp is never seat-claimed and has no lineage.
+var issuesOnlyColumns = map[string]bool{"holder_lineage": true}
+
 // TestSchemaParityIssuesVsWisps verifies that the wisps table has exactly the
-// same columns (by name and type) as the issues table. This catches schema drift
-// if columns are added to issues but not to wisps (or vice versa).
+// same columns (by name and type) as the issues table, apart from
+// issuesOnlyColumns. This catches schema drift if columns are added to issues
+// but not to wisps (or vice versa).
 func TestSchemaParityIssuesVsWisps(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
@@ -79,6 +84,15 @@ func TestSchemaParityIssuesVsWisps(t *testing.T) {
 	wispsMap := make(map[string]string, len(wispsCols))
 	for _, c := range wispsCols {
 		wispsMap[c.Name] = c.ColumnType
+	}
+	for name := range issuesOnlyColumns {
+		if _, ok := issuesMap[name]; !ok {
+			t.Errorf("issues-only column %q is missing from issues", name)
+		}
+		if _, ok := wispsMap[name]; ok {
+			t.Errorf("issues-only column %q is present in wisps", name)
+		}
+		delete(issuesMap, name)
 	}
 
 	// Check for columns in issues but missing from wisps

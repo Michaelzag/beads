@@ -56,6 +56,10 @@ func applySeatTestOperation(t *testing.T, ctx context.Context, tx *sql.Tx, inten
 		t.Fatalf("apply %s: %v", intent.RequestID, err)
 	}
 	want := issueops.SeatOperationReceipt{SeatOperationIntent: intent, Disposition: disposition, Reason: reason}
+	if disposition == issueops.SeatOperationAcquired {
+		// The receipt records the lineage this transaction sees after the claim.
+		want.HolderLineage = holderLineageTestRead(t, ctx, tx, "", intent.WorkItemID)
+	}
 	if got.ReadResult.Status != issueops.SeatOperationSettled || got.ReadResult.Receipt == nil || *got.ReadResult.Receipt != want ||
 		got.ReadResult.ObservedEpoch != 0 || got.ReadResult.MoveID != "" || !slices.Equal(got.PublicationTables, tables) {
 		t.Fatalf("apply %s: got %+v (receipt %+v), want staged %+v with tables %q", intent.RequestID, got, got.ReadResult.Receipt, want, tables)
@@ -204,7 +208,8 @@ func TestApplySeatOperationExactReplayAndWrongAssignee(t *testing.T) {
 		}, seatApplyTestEffectTables)
 		head := seatFenceTestHead(t, ctx, store)
 		settled := issueops.SeatOperationReadResult{Status: issueops.SeatOperationSettled,
-			Receipt: &issueops.SeatOperationReceipt{SeatOperationIntent: intent, Disposition: issueops.SeatOperationAcquired}}
+			Receipt: &issueops.SeatOperationReceipt{SeatOperationIntent: intent, Disposition: issueops.SeatOperationAcquired,
+				HolderLineage: holderLineageTestRead(t, ctx, store.db, head, intent.WorkItemID)}}
 		assertSeatApplyTestNoWrite(t, ctx, store, intent, issueops.SeatCloseConditions{}, settled)
 		if got := seatFenceTestHead(t, ctx, store); got != head {
 			t.Fatalf("replay advanced HEAD: %s, want %s", got, head)

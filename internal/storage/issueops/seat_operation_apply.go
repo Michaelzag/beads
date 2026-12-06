@@ -137,6 +137,13 @@ func ApplySeatOperationInTx(ctx context.Context, tx *sql.Tx, intent SeatOperatio
 	if err != nil {
 		return SeatOperationApplyResult{}, fmt.Errorf("%w: %w", ErrSeatOperationUnavailable, err)
 	}
+	if receipt.Disposition == SeatOperationAcquired {
+		// Record the lineage this transaction sees after the claim. It stays
+		// equal to the issue's only while this assignment is unbroken.
+		if receipt.HolderLineage, err = readHolderLineageInTx(ctx, tx, intent.WorkItemID); err != nil {
+			return SeatOperationApplyResult{}, fmt.Errorf("%w: %w", ErrSeatOperationUnavailable, err)
+		}
+	}
 
 	if err := TouchSeatFenceInTx(ctx, tx, intent.SeatID, intent.Epoch); err != nil {
 		return SeatOperationApplyResult{}, fmt.Errorf("%w: %w", ErrSeatOperationUnavailable, err)

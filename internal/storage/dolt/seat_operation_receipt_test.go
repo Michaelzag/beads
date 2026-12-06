@@ -14,6 +14,10 @@ import (
 	"github.com/steveyegge/beads/internal/types"
 )
 
+// seatOperationTestLineage stands in for an issue's holder lineage where a
+// test writes an acquired receipt directly.
+const seatOperationTestLineage = "5f0c2b1e-7d4a-4c3b-9e8f-0a1b2c3d4e5f"
+
 func seatOperationTestIntent(t *testing.T, ctx context.Context, store *DoltStore) issueops.SeatOperationIntent {
 	t.Helper()
 	var namespace string
@@ -53,7 +57,7 @@ func TestSeatOperationReceiptCommittedLifecycle(t *testing.T) {
 	closeIntent := claim
 	closeIntent.Operation, closeIntent.RequestID = issueops.SeatOperationClose, "close-1"
 	closeIntent.DeliveryAudit = issueops.SeatDeliveryAudit{Result: issueops.SeatDeliveryAuditSkipped, Rationale: "  exact signed rationale  "}
-	claimReceipt := issueops.SeatOperationReceipt{SeatOperationIntent: claim, Disposition: issueops.SeatOperationAcquired}
+	claimReceipt := issueops.SeatOperationReceipt{SeatOperationIntent: claim, Disposition: issueops.SeatOperationAcquired, HolderLineage: seatOperationTestLineage}
 	closeReceipt := issueops.SeatOperationReceipt{SeatOperationIntent: closeIntent, Disposition: issueops.SeatOperationRefused, Reason: issueops.SeatOperationCustodyMismatch}
 	unknown := issueops.SeatOperationReadResult{Status: issueops.SeatOperationUnknown}
 	claimSettled := issueops.SeatOperationReadResult{Status: issueops.SeatOperationSettled, Receipt: &claimReceipt}
@@ -101,7 +105,8 @@ func TestSeatOperationReceiptCommittedLifecycle(t *testing.T) {
 		fmt.Sprintf("_seat_operation_receipt_v1:%x", sha256.Sum256(claimCoords))).Scan(&storedClaim); err != nil {
 		t.Fatalf("read raw committed claim receipt: %v", err)
 	}
-	if !strings.Contains(storedClaim, `"assignee_slug":"seat-blue"`) || strings.Contains(storedClaim, `"assignee":`) || strings.Contains(storedClaim, `"delivery_audit"`) {
+	if !strings.Contains(storedClaim, `"assignee_slug":"seat-blue"`) || strings.Contains(storedClaim, `"assignee":`) || strings.Contains(storedClaim, `"delivery_audit"`) ||
+		!strings.HasSuffix(storedClaim, `"disposition":"acquired","holder_lineage":"`+seatOperationTestLineage+`"}`) {
 		t.Fatalf("unexpected raw claim receipt JSON: %s", storedClaim)
 	}
 	if err := issueops.TouchSeatFenceInTx(ctx, tx, closeIntent.SeatID, 1); err != nil {
@@ -190,9 +195,11 @@ func TestSeatOperationReceiptRejectsInvalidShape(t *testing.T) {
 		}},
 		{"close without audit", func(r *issueops.SeatOperationReceipt) { r.DeliveryAudit = issueops.SeatDeliveryAudit{} }},
 		{"claim with audit", func(r *issueops.SeatOperationReceipt) {
-			r.Operation, r.Disposition = issueops.SeatOperationClaim, issueops.SeatOperationAcquired
+			r.Operation, r.Disposition, r.HolderLineage = issueops.SeatOperationClaim, issueops.SeatOperationAcquired, seatOperationTestLineage
 		}},
-		{"claim disposition on close", func(r *issueops.SeatOperationReceipt) { r.Disposition = issueops.SeatOperationAcquired }},
+		{"claim disposition on close", func(r *issueops.SeatOperationReceipt) {
+			r.Disposition, r.HolderLineage = issueops.SeatOperationAcquired, seatOperationTestLineage
+		}},
 		{"success with reason", func(r *issueops.SeatOperationReceipt) { r.Reason = issueops.SeatOperationCustodyMismatch }},
 		{"refusal without reason", func(r *issueops.SeatOperationReceipt) { r.Disposition = issueops.SeatOperationRefused }},
 		{"free-form refusal", func(r *issueops.SeatOperationReceipt) {
@@ -200,6 +207,16 @@ func TestSeatOperationReceiptRejectsInvalidShape(t *testing.T) {
 		}},
 		{"empty assignee_slug", func(r *issueops.SeatOperationReceipt) { r.Assignee = "" }},
 		{"padded assignee_slug", func(r *issueops.SeatOperationReceipt) { r.Assignee = " seat-blue " }},
+		{"lineage on close", func(r *issueops.SeatOperationReceipt) { r.HolderLineage = seatOperationTestLineage }},
+		{"acquired without lineage", func(r *issueops.SeatOperationReceipt) { seatOperationTestAcquired(r, "") }},
+		{"malformed lineage", func(r *issueops.SeatOperationReceipt) { seatOperationTestAcquired(r, "not-a-holder-lineage") }},
+		{"uppercase lineage", func(r *issueops.SeatOperationReceipt) {
+			seatOperationTestAcquired(r, strings.ToUpper(seatOperationTestLineage))
+		}},
+		{"lineage on non-acquired claim", func(r *issueops.SeatOperationReceipt) {
+			seatOperationTestAcquired(r, seatOperationTestLineage)
+			r.Disposition, r.Reason = issueops.SeatOperationNonAcquired, issueops.SeatOperationAlreadyClaimed
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := valid
@@ -339,6 +356,9 @@ func TestSeatOperationReceiptPausedMutationLosesToMove(t *testing.T) {
 				}
 			}
 			receipt := issueops.SeatOperationReceipt{SeatOperationIntent: intent, Disposition: disposition}
+			if disposition == issueops.SeatOperationAcquired {
+				receipt.HolderLineage = seatOperationTestLineage
+			}
 			if err := issueops.RecordSeatOperationInTx(ctx, a, receipt); err != nil {
 				t.Fatalf("stage A's receipt: %v", err)
 			}
@@ -373,4 +393,66 @@ func TestSeatOperationReceiptPausedMutationLosesToMove(t *testing.T) {
 			}
 		})
 	}
+}
+
+// seatOperationTestAcquired turns a close receipt into an acquired claim
+// receipt with the given lineage.
+func seatOperationTestAcquired(r *issueops.SeatOperationReceipt, lineage string) {
+	r.Operation, r.DeliveryAudit = issueops.SeatOperationClaim, issueops.SeatDeliveryAudit{}
+	r.Disposition, r.Reason, r.HolderLineage = issueops.SeatOperationAcquired, "", lineage
+}
+
+// TestSeatOperationReceiptDecodesLegacyAcquired reads an acquired receipt
+// committed before receipts carried a holder lineage: it settles with an
+// empty lineage. An explicitly empty or misplaced lineage is not our encoding.
+func TestSeatOperationReceiptDecodesLegacyAcquired(t *testing.T) {
+	store, cleanup := setupTestStore(t)
+	defer cleanup()
+	ctx, cancel := testContext(t)
+	defer cancel()
+	legacy := seatOperationTestIntent(t, ctx, store)
+	legacy.RequestID = "request-legacy"
+	emptyLineage, closedLineage := legacy, legacy
+	emptyLineage.RequestID, closedLineage.RequestID = "request-empty-lineage", "request-closed-lineage"
+	closedLineage.Operation = issueops.SeatOperationClose
+	closedLineage.DeliveryAudit = issueops.SeatDeliveryAudit{Result: issueops.SeatDeliveryAuditPassed}
+
+	legacyReceipt := issueops.SeatOperationReceipt{SeatOperationIntent: legacy, Disposition: issueops.SeatOperationAcquired}
+	encode := func(intent issueops.SeatOperationIntent, receipt issueops.SeatOperationReceipt) (string, string) {
+		t.Helper()
+		coords, err := json.Marshal([3]string{intent.ProjectKey, intent.SeatID, intent.RequestID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := json.Marshal(receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("_seat_operation_receipt_v1:%x", sha256.Sum256(coords)), string(value)
+	}
+	legacyKey, legacyValue := encode(legacy, legacyReceipt)
+	if strings.Contains(legacyValue, "holder_lineage") {
+		t.Fatalf("legacy receipt encoded a lineage: %s", legacyValue)
+	}
+	emptyKey, emptyValue := encode(emptyLineage, issueops.SeatOperationReceipt{SeatOperationIntent: emptyLineage, Disposition: issueops.SeatOperationAcquired})
+	emptyValue = strings.TrimSuffix(emptyValue, "}") + `,"holder_lineage":""}`
+	closedKey, closedValue := encode(closedLineage, issueops.SeatOperationReceipt{
+		SeatOperationIntent: closedLineage, Disposition: issueops.SeatOperationClosed, HolderLineage: seatOperationTestLineage,
+	})
+
+	tx := beginSeatFenceTestTx(t, ctx, store)
+	if _, err := tx.ExecContext(ctx, "INSERT INTO metadata (`key`, value) VALUES (?, ?), (?, ?), (?, ?)",
+		legacyKey, legacyValue, emptyKey, emptyValue, closedKey, closedValue); err != nil {
+		t.Fatalf("plant committed receipts: %v", err)
+	}
+	stageSeatFenceTestMetadata(t, ctx, tx)
+	if err := commitSeatFenceTestTx(ctx, tx); err != nil {
+		t.Fatalf("publish receipts: %v", err)
+	}
+
+	tx = beginSeatFenceTestTx(t, ctx, store)
+	defer tx.Rollback()
+	assertSeatOperationTestRead(t, ctx, tx, legacy, issueops.SeatOperationReadResult{Status: issueops.SeatOperationSettled, Receipt: &legacyReceipt}, nil)
+	assertSeatOperationTestRead(t, ctx, tx, emptyLineage, issueops.SeatOperationReadResult{}, issueops.ErrSeatOperationUnavailable)
+	assertSeatOperationTestRead(t, ctx, tx, closedLineage, issueops.SeatOperationReadResult{}, issueops.ErrSeatOperationUnavailable)
 }
