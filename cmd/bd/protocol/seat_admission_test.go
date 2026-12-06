@@ -128,6 +128,12 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	if err != nil || json.Unmarshal(raw, &metadata) != nil || metadata.DoltDatabase == "" {
 		t.Fatalf("read tracker namespace from metadata.json: %v: %s", err, raw)
 	}
+	dsn := doltutil.ServerDSN{Host: "127.0.0.1", Port: testDoltPort, User: "root", Database: metadata.DoltDatabase}
+	db, err := sql.Open("mysql", dsn.String())
+	if err != nil {
+		t.Fatalf("open disposable Dolt witness: %v", err)
+	}
+	defer db.Close()
 
 	seed := make([]byte, ed25519.SeedSize)
 	for i := range seed {
@@ -322,6 +328,66 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	acquired := settled(claim, "acquired")
 	acquired["receipt"].(map[string]any)["holder_lineage"] = lineage
 	assertResult(admission(holder, "apply", claimJSON), acquired)
+	receiptID := func(requestID string) string {
+		coords := seatTestJSON(t, [3]string{"atlas", seatID, requestID})
+		return fmt.Sprintf("_seat_operation_receipt_v1:%x", sha256.Sum256(coords))
+	}
+	history := func(key string) seatTestRun {
+		input := seatTestJSON(t, map[string]any{"work_item_id": id, "receipt_id": key})
+		cmd := exec.Command(w.bd, "seat-receipt-history", "--json", "--readonly")
+		cmd.Dir, cmd.Env = w.dir, append(w.env(), "BD_OTEL_STDOUT=true")
+		cmd.Stdin = bytes.NewReader(input)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		run := seatTestRun{}
+		if err := cmd.Run(); err != nil {
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) {
+				t.Fatal(err)
+			}
+			run.code = exitErr.ExitCode()
+		}
+		run.stdout, run.stderr = stdout.String(), stderr.String()
+		return run
+	}
+	readHead := func() string {
+		t.Helper()
+		var hash string
+		if err := db.QueryRowContext(t.Context(), "SELECT DOLT_HASHOF('HEAD')").Scan(&hash); err != nil {
+			t.Fatalf("read tracker HEAD: %v", err)
+		}
+		return hash
+	}
+	key, claimHead := receiptID("request-claim-1"), readHead()
+	assertHistory := func(changed bool, currentLineage any) {
+		t.Helper()
+		head := readHead()
+		assertResult(history(key), map[string]any{
+			"status": "available", "work_item_id": id, "receipt_id": key,
+			"tracker_namespace": metadata.DoltDatabase, "branch": "main", "head": head,
+			"issue": map[string]any{"status": "in_progress", "assignee": holder, "holder_lineage": currentLineage},
+			"receipt": map[string]any{
+				"id": key, "disposition": "acquired", "assignee_slug": holder, "holder_lineage": lineage,
+				"found_in": "head", "introducing_commit": claimHead,
+			},
+			"receipt_commit_is_ancestor": true, "issue_changed_since_receipt": changed,
+		})
+		if after := readHead(); after != head {
+			t.Fatalf("history read moved tracker HEAD: %s -> %s", head, after)
+		}
+	}
+	assertUnavailableHistory := func(key, reason string) {
+		t.Helper()
+		run := history(key)
+		var got map[string]any
+		want := map[string]any{"status": "unavailable", "reason": reason, "work_item_id": id, "receipt_id": key}
+		if err := json.Unmarshal([]byte(run.stdout), &got); err != nil || run.code == 0 || !reflect.DeepEqual(got, want) {
+			t.Fatalf("want unavailable history %v: exit %d, stdout=%s stderr=%s (%v)", want, run.code, run.stdout, run.stderr, err)
+		}
+	}
+	assertHistory(false, lineage)
+	assertUnavailableHistory(receiptID("not-a-claim"), "receipt_missing")
+	assertRefused("malformed receipt history key", history(key[:len(key)-1]+"G"))
 	assertResult(admission(holder, "read", claimJSON, "--readonly"), acquired)
 	assertResult(admission(holder, "apply", claimJSON), acquired)
 	wrongSlugClaim := seatTestJSON(t, seatTestWith(claim, map[string]any{"assignee_slug": otherHolder}))
@@ -343,6 +409,7 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 		issue["holder_lineage"] == lineage || !holderLineagePattern.MatchString(fmt.Sprint(issue["holder_lineage"])) {
 		t.Fatalf("issue after away and back = %v; want a new lineage, not %s", issue, lineage)
 	}
+	assertHistory(true, w.showJSON(id)["holder_lineage"])
 	assertResult(admission(holder, "apply", claimJSON), acquired)
 	assertResult(admission(holder, "read", claimJSON, "--readonly"), acquired)
 
@@ -381,6 +448,7 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 	assertResult(admission(holder, "read", seatTestJSON(t, closeRead)), map[string]any{"status": "unknown"})
 	assertResult(admission(holder, "apply", seatTestJSON(t, closeApply)), settled(closeRead, "closed"))
 	assertResult(admission(holder, "read", seatTestJSON(t, closeRead)), settled(closeRead, "closed"))
+	assertUnavailableHistory(receiptID("request-close-1"), "receipt_not_acquired")
 	wrongSlugCloseRead := seatTestJSON(t, seatTestWith(closeRead, map[string]any{"assignee_slug": otherHolder}))
 	wrongSlugCloseApply := seatTestJSON(t, seatTestWith(closeApply, map[string]any{"assignee_slug": otherHolder}))
 	assertRefused("apply mismatched assignee_slug after committed close", admission(otherHolder, "apply", wrongSlugCloseApply))
@@ -398,12 +466,6 @@ func TestProtocol_SeatAdmission(t *testing.T) {
 
 	// The historical read returns the original tuple even after a genuine
 	// move changed the current epoch and operation, without publishing anything.
-	dsn := doltutil.ServerDSN{Host: "127.0.0.1", Port: testDoltPort, User: "root", Database: metadata.DoltDatabase}
-	db, err := sql.Open("mysql", dsn.String())
-	if err != nil {
-		t.Fatalf("open disposable Dolt witness: %v", err)
-	}
-	defer db.Close()
 	type provisionReadWitness struct {
 		head          string
 		dirtyMetadata int
