@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/steveyegge/beads/internal/storage"
+	"github.com/steveyegge/beads/internal/storage/eventprovenance"
 	"github.com/steveyegge/beads/internal/storage/issueops"
 	"github.com/steveyegge/beads/internal/types"
 )
@@ -263,10 +264,10 @@ func (s *DoltStore) DemoteToWisp(ctx context.Context, id string, updates map[str
 			return fmt.Errorf("delete copied comments for demoted issue %s: %w", id, err)
 		}
 
-		if _, err := tx.ExecContext(ctx, `
-		INSERT INTO wisp_events (issue_id, event_type, actor, old_value, new_value)
-		VALUES (?, ?, ?, ?, ?)
-	`, id, types.EventUpdated, actor, "", "demoted to wisp"); err != nil {
+		if err := eventprovenance.Record(ctx, tx, "wisp_events", eventprovenance.Event{
+			IssueID: id, Type: string(types.EventUpdated), Actor: actor,
+			OldValue: eventprovenance.String(""), NewValue: eventprovenance.String("demoted to wisp"),
+		}, true); err != nil {
 			return fmt.Errorf("record demotion event for demoted issue %s: %w", id, err)
 		}
 

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/steveyegge/beads/internal/storage/eventprovenance"
 	"github.com/steveyegge/beads/internal/types"
 )
 
@@ -155,16 +156,14 @@ func ImportIssueCommentInTx(ctx context.Context, tx *sql.Tx, issueID, author, te
 
 // AddCommentEventInTx adds a comment as an event to an issue within a transaction.
 // Routes to events or wisp_events based on wisp status.
-//
-//nolint:gosec // G201: table names come from WispTableRouting (hardcoded constants)
 func AddCommentEventInTx(ctx context.Context, tx *sql.Tx, issueID, actor, comment string) error {
 	isWisp := IsActiveWispInTx(ctx, tx, issueID)
 	_, _, eventTable, _ := WispTableRouting(isWisp)
 
-	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
-		INSERT INTO %s (issue_id, event_type, actor, comment)
-		VALUES (?, ?, ?, ?)
-	`, eventTable), issueID, types.EventCommented, actor, comment); err != nil {
+	if err := eventprovenance.Record(ctx, tx, eventTable, eventprovenance.Event{
+		IssueID: issueID, Type: string(types.EventCommented), Actor: actor,
+		Comment: eventprovenance.String(comment),
+	}, true); err != nil {
 		return fmt.Errorf("add comment event to %s: %w", eventTable, err)
 	}
 	return nil

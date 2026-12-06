@@ -3,8 +3,11 @@ package db
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/steveyegge/beads/internal/storage/domain"
+	"github.com/steveyegge/beads/internal/storage/eventprovenance"
+	"github.com/steveyegge/beads/internal/types"
 )
 
 func NewEventsSQLRepository(runner Runner) domain.EventsSQLRepository {
@@ -22,11 +25,12 @@ func (r *eventsSQLRepositoryImpl) Record(ctx context.Context, evt domain.Event, 
 	if opts.UseWispsTable {
 		table = "wisp_events"
 	}
-	//nolint:gosec // G201: table is one of two hardcoded constants
-	_, err := r.runner.ExecContext(ctx, fmt.Sprintf(`
-		INSERT INTO %s (issue_id, event_type, actor, old_value, new_value)
-		VALUES (?, ?, ?, ?, ?)
-	`, table), evt.IssueID, string(evt.Type), evt.Actor, evt.OldValue, evt.NewValue)
+	eligible := (evt.Type != types.EventLabelAdded && evt.Type != types.EventLabelRemoved) ||
+		!strings.HasPrefix(evt.NewValue, "repo:")
+	err := eventprovenance.Record(ctx, r.runner, table, eventprovenance.Event{
+		IssueID: evt.IssueID, Type: string(evt.Type), Actor: evt.Actor,
+		OldValue: eventprovenance.String(evt.OldValue), NewValue: eventprovenance.String(evt.NewValue),
+	}, eligible)
 	if err != nil {
 		return fmt.Errorf("db: record event in %s: %w", table, err)
 	}

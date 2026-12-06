@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/steveyegge/beads/internal/storage"
+	"github.com/steveyegge/beads/internal/storage/eventprovenance"
 	"github.com/steveyegge/beads/internal/storage/issueops"
 	"github.com/steveyegge/beads/internal/storage/schema"
 	"github.com/steveyegge/beads/internal/storage/versioncontrolops"
@@ -902,11 +903,10 @@ func (t *doltTransaction) AddComment(ctx context.Context, issueID, actor, commen
 		table = "wisp_events"
 	}
 
-	//nolint:gosec // G201: table is hardcoded
-	_, err := t.tx.ExecContext(ctx, fmt.Sprintf(`
-		INSERT INTO %s (issue_id, event_type, actor, comment)
-		VALUES (?, ?, ?, ?)
-	`, table), issueID, types.EventCommented, actor, comment)
+	err := eventprovenance.Record(ctx, t.tx, table, eventprovenance.Event{
+		IssueID: issueID, Type: string(types.EventCommented), Actor: actor,
+		Comment: eventprovenance.String(comment),
+	}, true)
 	if err == nil {
 		t.dirty.MarkDirty(table)
 	}
