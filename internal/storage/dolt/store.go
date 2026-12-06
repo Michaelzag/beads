@@ -1283,18 +1283,7 @@ func (s *DoltStore) execWithLongTimeout(ctx context.Context, query string, args 
 	}
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	// Push and fetch update local remote-tracking refs as well as pull.
-	unlock, err := schema.AcquirePublicationLock(ctx, conn)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	tx, err := conn.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
@@ -1320,17 +1309,8 @@ func (s *DoltStore) execWithLongTimeoutNoTx(ctx context.Context, query string, a
 		return fmt.Errorf("failed to open long-timeout connection: %w", err)
 	}
 	defer db.Close()
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	unlock, err := schema.AcquirePublicationLock(ctx, conn)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	_, err = conn.ExecContext(ctx, query, args...)
+	db.SetMaxOpenConns(1)
+	_, err = db.ExecContext(ctx, query, args...)
 	return err
 }
 
@@ -1650,12 +1630,12 @@ func (s *DoltStore) CLIDir() string {
 // DoltGC runs Dolt garbage collection to reclaim disk space.
 // Pins a single connection to avoid session state loss on pooled *sql.DB.
 func (s *DoltStore) DoltGC(ctx context.Context) error {
-	ctx, unlock, err := s.lockPublication(ctx)
+	conn, err := s.db.Conn(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("acquire connection for gc: %w", err)
 	}
-	defer unlock()
-	return versioncontrolops.DoltGC(ctx, ctx.Value(publicationScopeKey{}).(publicationScope).conn)
+	defer conn.Close()
+	return versioncontrolops.DoltGC(ctx, conn)
 }
 
 // Flatten squashes all Dolt commit history into a single commit.
@@ -2072,17 +2052,47 @@ func fsckCouldNotOpen(output string) bool {
 	}
 }
 
-// doltCLIPush refuses a subprocess that could update local tracking refs
-// after its owning SQL session has released the publication lock.
+// doltCLIPush transfers committed history without changing the local working set.
 func (s *DoltStore) doltCLIPush(ctx context.Context, remote string, force bool, creds *remoteCredentials) error {
-	return fmt.Errorf("CLI push to %s is unavailable: cannot guarantee the database publication lock for a separate process", remote)
+	if err := s.prePushFSCK(ctx); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, cliExecTimeout)
+	defer cancel()
+	args := []string{"push"}
+	if force {
+		args = append(args, "--force")
+	}
+	args = append(args, remote, s.branch)
+	cmd := exec.CommandContext(ctx, "dolt", args...) // #nosec G204 -- fixed command with validated remote/branch
+	cmd.Dir = s.CLIDir()
+	creds.applyToCmd(cmd)
+	if s.isS3Remote(ctx, remote) {
+		applyS3ChecksumEnvToCmd(cmd)
+	}
+	applyNoGitHooksToCmd(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("dolt push failed: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
 }
 
-// doltCLIPull refuses a subprocess that cannot own the SQL publication fence.
+// doltCLIPull transfers using the CLI credentials, then merges locally in SQL.
 func (s *DoltStore) doltCLIPull(ctx context.Context, remote string, creds *remoteCredentials) error {
-	// A separate process can outlive this process or its SQL session and
-	// continue mutating after the server releases the named lock.
-	return fmt.Errorf("CLI pull from %s is unavailable: cannot guarantee the database publication lock for a separate process", remote)
+	ctx, cancel := context.WithTimeout(ctx, cliExecTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "dolt", "fetch", remote, s.branch) // #nosec G204 -- fixed command
+	cmd.Dir = s.CLIDir()
+	creds.applyToCmd(cmd)
+	if s.isS3Remote(ctx, remote) {
+		applyS3ChecksumEnvToCmd(cmd)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("dolt pull failed: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return s.mergeFetched(ctx, remote+"/"+s.branch, false, true, nil)
 }
 
 // Push pushes commits to the remote.
@@ -2182,8 +2192,7 @@ func (s *DoltStore) pushToRemote(ctx context.Context, remote string, force bool)
 
 // Pull pulls changes from the remote.
 // Passes branch explicitly to avoid "did not specify a branch" errors.
-// Remotes requiring CLI routing are refused because the subprocess cannot own the publication fence.
-// For non-SSH Hosted Dolt (remoteUser set), uses CALL DOLT_PULL with --user authentication.
+// CLI and SQL routes fetch without the fence, then merge the tracking branch locally.
 //
 // If the pull results in merge conflicts on the metadata table only (e.g., from
 // stale dolt_auto_push_* rows on multi-machine setups), the conflicts are
@@ -2212,39 +2221,49 @@ func (s *DoltStore) pullFromRemote(ctx context.Context, remote string) (retErr e
 	)
 	defer func() { endSpan(span, retErr) }()
 
+	// Preserve the pre-transfer commit even when fetching fails.
+	if err := s.commitBeforePull(ctx); err != nil {
+		return err
+	}
 	creds := s.credentialsForRemote(remote)
-	// Refuse before auto-committing any pending changes.
 	if s.isGitProtocolRemote(ctx, remote) || s.shouldUseCLIForCredentials(ctx, remote, creds) || s.shouldUseCLIForCloudAuth(remote) {
 		return s.doltCLIPull(ctx, remote, creds)
 	}
 	if s.remoteUser != "" && remote == s.remote {
 		return withRemoteOperationEnv(creds, s.isS3Remote(ctx, remote), func() error {
-			if err := s.pullWithAutoResolve(ctx, "CALL DOLT_PULL('--user', ?, ?, ?)", s.remoteUser, remote, s.branch); err != nil {
+			if err := s.execWithLongTimeout(ctx, "CALL DOLT_FETCH('--user', ?, ?, ?)", s.remoteUser, remote, s.branch); err != nil {
+				return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
+			}
+			if err := s.mergeFetched(ctx, remote+"/"+s.branch, true, false, nil); err != nil {
 				return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
 			}
 			return nil
 		})
 	}
 	return withRemoteOperationEnv(nil, s.isS3Remote(ctx, remote), func() error {
-		if err := s.pullWithAutoResolve(ctx, "CALL DOLT_PULL(?, ?)", remote, s.branch); err != nil {
+		if err := s.execWithLongTimeout(ctx, "CALL DOLT_FETCH(?, ?)", remote, s.branch); err != nil {
+			return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
+		}
+		if err := s.mergeFetched(ctx, remote+"/"+s.branch, true, false, nil); err != nil {
 			return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
 		}
 		return nil
 	})
 }
 
-// pullWithAutoResolve executes a DOLT_PULL query with long timeout and auto-resolves
-// metadata-only merge conflicts using "theirs" strategy. This handles the common case
-// where machine-local metadata rows (e.g., dolt_auto_push_*) diverge across clones
-// and cause recurring merge conflicts on pull (GH#2466).
-//
-// Dolt may report merge conflicts in two ways:
-//  1. DOLT_PULL itself returns an error (under autocommit)
-//  2. DOLT_PULL succeeds but tx.Commit() fails (conflicts in working set)
-//
-// This method handles both by checking for conflicts after the pull call
-// (whether it errored or not) and auto-resolving metadata-only conflicts.
-func (s *DoltStore) pullWithAutoResolve(ctx context.Context, query string, args ...any) error {
+func (s *DoltStore) commitBeforePull(ctx context.Context) error {
+	if !s.readOnly {
+		if err := s.Commit(ctx, "auto-commit before pull"); err != nil && !isDoltNothingToCommit(err) {
+			return fmt.Errorf("failed to commit pending changes before pull: %w", err)
+		}
+	}
+	return nil
+}
+
+// mergeFetched applies the already fetched tracking ref under one pinned fence.
+// SQL pull auto-resolves metadata-only conflicts; CLI pull leaves conflicts
+// visible for manual resolution, as before.
+func (s *DoltStore) mergeFetched(ctx context.Context, trackingRef string, autoResolve, leaveConflicts bool, peerConflicts *[]storage.Conflict) error {
 	cfg, err := mysql.ParseDSN(s.connStr)
 	if err != nil {
 		return fmt.Errorf("failed to parse DSN for long-timeout connection: %w", err)
@@ -2266,41 +2285,54 @@ func (s *DoltStore) pullWithAutoResolve(ctx context.Context, query string, args 
 		return err
 	}
 	defer unlock()
-	// Commit pre-existing changes on this same pinned session before pulling.
-	ctx = context.WithValue(ctx, publicationScopeKey{}, publicationScope{s, conn})
-	if !s.readOnly {
-		if err := s.Commit(ctx, "auto-commit before pull"); err != nil && !isDoltNothingToCommit(err) {
-			return fmt.Errorf("failed to commit pending changes before pull: %w", err)
-		}
-	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
 
 	// Allow commits with conflicts so we can inspect and resolve them.
-	if _, err := tx.ExecContext(ctx, "SET @@dolt_allow_commit_conflicts = 1"); err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("failed to set dolt_allow_commit_conflicts: %w", err)
+	if autoResolve || leaveConflicts {
+		if _, err := tx.ExecContext(ctx, "SET @@dolt_allow_commit_conflicts = 1"); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("failed to set dolt_allow_commit_conflicts: %w", err)
+		}
 	}
 
-	_, pullErr := tx.ExecContext(ctx, query, args...)
-
-	// GH#3144: When DOLT_PULL fails because upstream branch tracking is not
-	// configured in repo_state.json (common when remote was added via
-	// bd dolt remote add rather than bd bootstrap/dolt clone), fall back to
-	// DOLT_FETCH + DOLT_MERGE which does not require tracking config.
-	if pullErr != nil && isBranchTrackingError(pullErr) {
-		if _, err := tx.ExecContext(ctx, "CALL DOLT_FETCH(?, ?)", s.remote, s.branch); err != nil {
+	_, pullErr := tx.ExecContext(ctx, "CALL DOLT_MERGE(?)", trackingRef)
+	if pullErr != nil && strings.Contains(pullErr.Error(), "up to date") {
+		pullErr = nil
+	}
+	if !autoResolve {
+		if leaveConflicts {
+			conflicts, err := versioncontrolops.GetConflicts(ctx, tx)
+			if err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			if len(conflicts) > 0 {
+				if err := tx.Commit(); err != nil {
+					return err
+				}
+				if peerConflicts != nil {
+					*peerConflicts = conflicts
+					return nil
+				}
+				return fmt.Errorf("merge conflicts require resolution")
+			}
+		}
+		if pullErr == nil {
+			pullErr = tx.Commit()
+		} else {
 			_ = tx.Rollback()
-			return fmt.Errorf("fetch from %s/%s: %w", s.remote, s.branch, err)
 		}
-		trackingRef := s.remote + "/" + s.branch
-		_, mergeErr := tx.ExecContext(ctx, "CALL DOLT_MERGE(?)", trackingRef)
-		if mergeErr != nil && strings.Contains(mergeErr.Error(), "up to date") {
-			mergeErr = nil
+		if pullErr != nil && peerConflicts != nil {
+			conflicts, err := versioncontrolops.GetConflicts(ctx, conn)
+			if err == nil && len(conflicts) > 0 {
+				*peerConflicts = conflicts
+				return nil
+			}
 		}
-		pullErr = mergeErr
+		return pullErr
 	}
 
 	// Check for merge conflicts regardless of whether DOLT_PULL errored.
@@ -2386,12 +2418,7 @@ func (s *DoltStore) Branch(ctx context.Context, name string) (retErr error) {
 		)...),
 	)
 	defer func() { endSpan(span, retErr) }()
-	ctx, unlock, err := s.lockPublication(ctx)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return versioncontrolops.CreateBranch(ctx, ctx.Value(publicationScopeKey{}).(publicationScope).conn, name)
+	return versioncontrolops.CreateBranch(ctx, s.db, name)
 }
 
 // Checkout switches to the specified branch
@@ -2447,12 +2474,7 @@ func (s *DoltStore) CurrentBranch(ctx context.Context) (string, error) {
 
 // DeleteBranch deletes a branch (used to clean up import branches)
 func (s *DoltStore) DeleteBranch(ctx context.Context, branch string) error {
-	ctx, unlock, err := s.lockPublication(ctx)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return versioncontrolops.DeleteBranch(ctx, ctx.Value(publicationScopeKey{}).(publicationScope).conn, branch)
+	return versioncontrolops.DeleteBranch(ctx, s.db, branch)
 }
 
 // Log returns recent commit history
@@ -2486,12 +2508,7 @@ func (s *DoltStore) HasRemote(ctx context.Context, name string) (bool, error) {
 
 // AddRemote adds a Dolt remote
 func (s *DoltStore) AddRemote(ctx context.Context, name, url string) error {
-	ctx, unlock, err := s.lockPublication(ctx)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	_, err = ctx.Value(publicationScopeKey{}).(publicationScope).conn.ExecContext(ctx, "CALL DOLT_REMOTE('add', ?, ?)", name, url)
+	_, err := s.db.ExecContext(ctx, "CALL DOLT_REMOTE('add', ?, ?)", name, url)
 	if err != nil {
 		return fmt.Errorf("failed to add remote %s: %w", name, err)
 	}

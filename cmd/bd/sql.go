@@ -8,7 +8,6 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/steveyegge/beads/internal/storage"
-	"github.com/steveyegge/beads/internal/storage/schema"
 )
 
 var sqlCmd = &cobra.Command{
@@ -29,7 +28,7 @@ The query is passed directly to the database. SELECT queries return results as a
 table (or JSON/CSV with --json/--csv). Non-SELECT queries (INSERT, UPDATE, DELETE)
 report the number of rows affected.
 
-WARNING: Direct database access bypasses the storage layer. Use with caution.`,
+WARNING: Direct database access bypasses the storage layer and publication fence. Use with caution.`,
 	Args: cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		if !usesSQLServer() {
@@ -53,20 +52,6 @@ WARNING: Direct database access bypasses the storage layer. Use with caution.`,
 		}
 
 		ctx := rootCtx
-		// Raw SQL can mutate history through procedures even when it returns rows.
-		// Pin the session and fence the whole statement regardless of its prefix.
-		conn, err := db.Conn(ctx)
-		if err != nil {
-			FatalErrorRespectJSON("pin SQL connection: %v", err)
-			return
-		}
-		defer conn.Close()
-		unlock, err := schema.AcquirePublicationLock(ctx, conn)
-		if err != nil {
-			FatalErrorRespectJSON("acquire publication lock: %v", err)
-			return
-		}
-		defer unlock()
 
 		// Detect if it's a read query (SELECT, EXPLAIN, PRAGMA, SHOW, DESCRIBE, WITH)
 		trimmed := strings.TrimSpace(strings.ToUpper(query))
@@ -78,7 +63,7 @@ WARNING: Direct database access bypasses the storage layer. Use with caution.`,
 			strings.HasPrefix(trimmed, "WITH")
 
 		if isRead {
-			rows, err := conn.QueryContext(ctx, query)
+			rows, err := db.QueryContext(ctx, query)
 			if err != nil {
 				FatalErrorRespectJSON("query error: %v", err)
 			}
@@ -209,7 +194,7 @@ WARNING: Direct database access bypasses the storage layer. Use with caution.`,
 			// Write query
 			CheckReadonly("sql")
 
-			result, err := conn.ExecContext(ctx, query)
+			result, err := db.ExecContext(ctx, query)
 			if err != nil {
 				FatalErrorRespectJSON("exec error: %v", err)
 			}

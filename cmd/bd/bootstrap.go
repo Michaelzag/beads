@@ -21,7 +21,6 @@ import (
 	"github.com/steveyegge/beads/internal/storage/dolt"
 	"github.com/steveyegge/beads/internal/storage/doltutil"
 	"github.com/steveyegge/beads/internal/storage/embeddeddolt"
-	"github.com/steveyegge/beads/internal/storage/schema"
 	"github.com/steveyegge/beads/internal/storage/versioncontrolops"
 	"golang.org/x/term"
 )
@@ -781,17 +780,7 @@ func cloneViaEmbedded(ctx context.Context, beadsDir, remoteURL, dbName string) e
 	}
 	defer func() { _ = cleanup() }()
 
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	lockName := schema.MigrationLockName(dbName)
-	if err := schema.AcquireMigrationLock(ctx, conn, lockName); err != nil {
-		return err
-	}
-	defer schema.ReleaseMigrationLock(conn, lockName)
-	if err := versioncontrolops.DoltClone(ctx, conn, remoteURL, dbName); err != nil {
+	if err := versioncontrolops.DoltClone(ctx, db, remoteURL, dbName); err != nil {
 		return fmt.Errorf("clone from remote: %w", err)
 	}
 	fmt.Fprintf(os.Stderr, "Synced database from %s\n", remoteURL)
@@ -828,17 +817,7 @@ func cloneViaServer(ctx context.Context, beadsDir, remoteURL, dbName string, cfg
 			cfg.GetDoltServerHost(), port, err)
 	}
 
-	conn, err := db.Conn(cloneCtx)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	lockName := schema.MigrationLockName(dbName)
-	if err := schema.AcquireMigrationLock(cloneCtx, conn, lockName); err != nil {
-		return err
-	}
-	defer schema.ReleaseMigrationLock(conn, lockName)
-	if err := versioncontrolops.DoltClone(cloneCtx, conn, remoteURL, dbName); err != nil {
+	if err := versioncontrolops.DoltClone(cloneCtx, db, remoteURL, dbName); err != nil {
 		return fmt.Errorf("clone from remote via server: %w", err)
 	}
 	fmt.Fprintf(os.Stderr, "Synced database from %s (via server at %s:%d)\n",

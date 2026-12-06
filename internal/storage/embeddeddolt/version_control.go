@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/steveyegge/beads/internal/storage"
 	"github.com/steveyegge/beads/internal/storage/issueops"
@@ -43,12 +44,20 @@ func (s *EmbeddedDoltStore) withDBConn(ctx context.Context, fn func(db versionco
 		return err
 	}
 	defer conn.Close()
-	unlock, err := schema.AcquirePublicationLock(ctx, conn)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	return fn(conn)
+}
+
+// withPublicationDBConn fences only operations which mutate the shared branch.
+func (s *EmbeddedDoltStore) withPublicationDBConn(ctx context.Context, fn func(db versioncontrolops.DBConn) error) error {
+	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+		conn := db.(*sql.Conn)
+		unlock, err := schema.AcquirePublicationLock(ctx, conn)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		return fn(conn)
+	})
 }
 
 func (s *EmbeddedDoltStore) Commit(ctx context.Context, message string) error {
@@ -105,7 +114,7 @@ func (s *EmbeddedDoltStore) Branch(ctx context.Context, name string) error {
 }
 
 func (s *EmbeddedDoltStore) Checkout(ctx context.Context, branch string) error {
-	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+	return s.withPublicationDBConn(ctx, func(db versioncontrolops.DBConn) error {
 		return versioncontrolops.CheckoutBranch(ctx, db, branch)
 	})
 }
@@ -175,7 +184,7 @@ func (s *EmbeddedDoltStore) Log(ctx context.Context, limit int) ([]storage.Commi
 
 func (s *EmbeddedDoltStore) Merge(ctx context.Context, branch string) ([]storage.Conflict, error) {
 	var conflicts []storage.Conflict
-	err := s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+	err := s.withPublicationDBConn(ctx, func(db versioncontrolops.DBConn) error {
 		var err error
 		conflicts, err = versioncontrolops.Merge(ctx, db, branch, commitAuthor)
 		return err
@@ -186,7 +195,7 @@ func (s *EmbeddedDoltStore) Merge(ctx context.Context, branch string) ([]storage
 // MergeWithStrategy resolves and publishes on the same pinned embedded session.
 func (s *EmbeddedDoltStore) MergeWithStrategy(ctx context.Context, branch, strategy string) ([]storage.Conflict, error) {
 	var conflicts []storage.Conflict
-	err := s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+	err := s.withPublicationDBConn(ctx, func(db versioncontrolops.DBConn) error {
 		var err error
 		conflicts, err = versioncontrolops.Merge(ctx, db, branch, commitAuthor)
 		if err != nil || len(conflicts) == 0 || strategy == "" {
@@ -218,7 +227,7 @@ func (s *EmbeddedDoltStore) GetConflicts(ctx context.Context) ([]storage.Conflic
 }
 
 func (s *EmbeddedDoltStore) ResolveConflicts(ctx context.Context, table string, strategy string) error {
-	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+	return s.withPublicationDBConn(ctx, func(db versioncontrolops.DBConn) error {
 		return versioncontrolops.ResolveConflicts(ctx, db, table, strategy)
 	})
 }
@@ -262,9 +271,7 @@ func (s *EmbeddedDoltStore) Push(ctx context.Context) error {
 }
 
 func (s *EmbeddedDoltStore) Pull(ctx context.Context) error {
-	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
-		return versioncontrolops.Pull(ctx, db, defaultRemote, s.branch, remoteAuthUser())
-	})
+	return s.PullRemote(ctx, defaultRemote)
 }
 
 func (s *EmbeddedDoltStore) ForcePush(ctx context.Context) error {
@@ -284,7 +291,7 @@ func (s *EmbeddedDoltStore) PushRemote(ctx context.Context, remote string, force
 
 func (s *EmbeddedDoltStore) PullRemote(ctx context.Context, remote string) error {
 	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
-		return versioncontrolops.Pull(ctx, db, remote, s.branch, remoteAuthUser())
+		return s.pullOnConn(ctx, db, remote, nil)
 	})
 }
 
@@ -309,18 +316,39 @@ func (s *EmbeddedDoltStore) PullFrom(ctx context.Context, peer string) ([]storag
 
 	var conflicts []storage.Conflict
 	err := s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
-		if pullErr := versioncontrolops.Pull(ctx, db, peer, s.branch, remoteAuthUser()); pullErr != nil {
-			// Check if the error is due to merge conflicts.
-			c, conflictErr := versioncontrolops.GetConflicts(ctx, db)
-			if conflictErr == nil && len(c) > 0 {
-				conflicts = c
-				return nil
-			}
-			return fmt.Errorf("pull from %s: %w", peer, pullErr)
-		}
-		return nil
+		return s.pullOnConn(ctx, db, peer, &conflicts)
 	})
 	return conflicts, err
+}
+
+// pullOnConn performs network transfer before fencing the local merge.
+func (s *EmbeddedDoltStore) pullOnConn(ctx context.Context, db versioncontrolops.DBConn, remote string, conflicts *[]storage.Conflict) error {
+	var err error
+	if user := remoteAuthUser(); user != "" {
+		_, err = db.ExecContext(ctx, "CALL DOLT_FETCH('--user', ?, ?, ?)", user, remote, s.branch)
+	} else {
+		_, err = db.ExecContext(ctx, "CALL DOLT_FETCH(?, ?)", remote, s.branch)
+	}
+	if err != nil {
+		return fmt.Errorf("fetch from %s/%s: %w", remote, s.branch, err)
+	}
+	unlock, err := schema.AcquirePublicationLock(ctx, db.(*sql.Conn))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	trackingRef := remote + "/" + s.branch
+	_, err = db.ExecContext(ctx, "CALL DOLT_MERGE(?)", trackingRef)
+	if err == nil || strings.Contains(err.Error(), "up to date") {
+		return nil
+	}
+	if conflicts != nil {
+		if c, conflictErr := versioncontrolops.GetConflicts(ctx, db); conflictErr == nil && len(c) > 0 {
+			*conflicts = c
+			return nil
+		}
+	}
+	return fmt.Errorf("merge %s: %w", trackingRef, err)
 }
 
 // ---------------------------------------------------------------------------
@@ -402,7 +430,7 @@ func (s *EmbeddedDoltStore) RestoreDatabase(ctx context.Context, dir string, for
 		return err
 	}
 
-	return s.withDBConn(ctx, func(db versioncontrolops.DBConn) error {
+	return s.withPublicationDBConn(ctx, func(db versioncontrolops.DBConn) error {
 		return versioncontrolops.BackupRestore(ctx, db, backupURL, s.database, force)
 	})
 }

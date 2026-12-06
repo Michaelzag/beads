@@ -5,14 +5,15 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/steveyegge/beads/internal/config"
 	"github.com/steveyegge/beads/internal/storage"
 	"github.com/steveyegge/beads/internal/storage/doltutil"
 	"github.com/steveyegge/beads/internal/storage/issueops"
-	"github.com/steveyegge/beads/internal/storage/schema"
 	"github.com/steveyegge/beads/internal/storage/versioncontrolops"
 )
 
@@ -53,45 +54,36 @@ func (s *DoltStore) pushRefToPeer(ctx context.Context, peer string, refspec stri
 
 // PullFrom pulls changes from a specific peer remote.
 // If credentials are stored for this peer, they are used automatically.
-// Remotes requiring CLI routing are refused: a subprocess cannot own the SQL publication fence.
+// Transfers run before the local merge takes the publication fence.
 // Returns any merge conflicts if present.
 func (s *DoltStore) PullFrom(ctx context.Context, peer string) ([]storage.Conflict, error) {
+	if err := s.commitBeforePull(ctx); err != nil {
+		return nil, err
+	}
 	var conflicts []storage.Conflict
 	gitProtocol := s.isPeerGitProtocolRemote(ctx, peer)
 	err := s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
 		if gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
-			return s.doltCLIPullFromPeer(ctx, peer, creds)
+			if err := s.doltCLIFetchFromPeer(ctx, peer, creds, s.branch); err != nil {
+				return err
+			}
+			return s.mergeFetched(ctx, peer+"/"+s.branch, false, true, &conflicts)
 		}
 		return withEnvCredentials(creds, func() error {
-			ctx, unlock, err := s.lockPublication(ctx)
-			if err != nil {
-				return err
+			// The base one-argument DOLT_PULL uses the current branch's
+			// upstream branch name, not necessarily the local branch name.
+			var tracked sql.NullString
+			if err := s.db.QueryRowContext(ctx, "SELECT branch FROM dolt_branches WHERE name = ACTIVE_BRANCH()").Scan(&tracked); err != nil {
+				return fmt.Errorf("failed to read upstream branch for peer %s: %w", peer, err)
 			}
-			defer unlock()
-			conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
-			if !s.readOnly {
-				if err := s.Commit(ctx, "auto-commit before pull"); err != nil && !isDoltNothingToCommit(err) {
-					return fmt.Errorf("failed to commit pending changes before pull: %w", err)
-				}
+			if !tracked.Valid || tracked.String == "" {
+				return fmt.Errorf("failed to pull from peer %s: did not specify a branch and no upstream branch is configured", peer)
 			}
-			tx, err := conn.BeginTx(ctx, nil)
-			if err != nil {
-				return err
+			if err := s.execWithLongTimeout(ctx, "CALL DOLT_FETCH(?)", peer); err != nil {
+				return fmt.Errorf("failed to pull from peer %s: %w", peer, err)
 			}
-			defer tx.Rollback()
-			_, pullErr := tx.ExecContext(ctx, "CALL DOLT_PULL(?)", peer)
-			if pullErr == nil {
-				pullErr = tx.Commit()
-			} else {
-				_ = tx.Rollback()
-			}
-			if pullErr != nil {
-				c, conflictErr := versioncontrolops.GetConflicts(ctx, conn)
-				if conflictErr == nil && len(c) > 0 {
-					conflicts = c
-					return nil
-				}
-				return fmt.Errorf("failed to pull from peer %s: %w", peer, pullErr)
+			if err := s.mergeFetched(ctx, peer+"/"+tracked.String, false, false, &conflicts); err != nil {
+				return fmt.Errorf("failed to pull from peer %s: %w", peer, err)
 			}
 			return nil
 		})
@@ -101,7 +93,7 @@ func (s *DoltStore) PullFrom(ctx context.Context, peer string) ([]storage.Confli
 
 // Fetch fetches refs from a peer without merging.
 // If credentials are stored for this peer, they are used automatically.
-// Remotes requiring CLI routing are refused because fetch updates local tracking refs.
+// Fetch does not change the shared branch working set.
 func (s *DoltStore) Fetch(ctx context.Context, peer string) error {
 	if s.isPeerGitProtocolRemote(ctx, peer) {
 		return s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
@@ -206,12 +198,7 @@ func (s *DoltStore) migrateServerRootRemotes(cliDir string) []storage.RemoteInfo
 
 // RemoveRemote removes a configured remote.
 func (s *DoltStore) RemoveRemote(ctx context.Context, name string) error {
-	ctx, unlock, err := s.lockPublication(ctx)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return versioncontrolops.RemoveRemote(ctx, ctx.Value(publicationScopeKey{}).(publicationScope).conn, name)
+	return versioncontrolops.RemoveRemote(ctx, s.db, name)
 }
 
 // SyncStatus returns the sync status with a peer.
@@ -341,10 +328,10 @@ func (s *DoltStore) syncMerge(ctx context.Context, peer, strategy string, result
 				return fmt.Errorf("conflict resolution failed for %s: %w", c.Field, err)
 			}
 		}
+		result.ConflictsResolved = true
 		if err := s.Commit(ctx, fmt.Sprintf("Resolve conflicts from %s using %s strategy", peer, strategy)); err != nil {
 			return fmt.Errorf("failed to commit conflict resolution: %w", err)
 		}
-		result.ConflictsResolved = true
 	}
 	result.Merged = true
 	_ = conn.QueryRowContext(ctx, "SELECT DOLT_HASHOF('HEAD')").Scan(&afterCommit)
@@ -368,36 +355,18 @@ func (s *DoltStore) filteredPushToPeer(ctx context.Context, peer string, exclude
 	if len(excludeTypes) == 0 {
 		return s.PushTo(ctx, peer)
 	}
-	// Resolve the route and peer credentials before pinning the SQL session.
-	// On the SQL route the environment lock must precede the publication
-	// lock, just as it does for pull. No store-pool queries are permitted
-	// by the push callback while the staging branch is alive.
-	gitProtocol := s.isPeerGitProtocolRemote(ctx, peer)
-	return s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
-		if gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
-			return s.doltCLIPushRefToPeer(ctx, peer, s.branch, creds)
-		}
-		return withEnvCredentials(creds, func() error {
-			return s.publishFilteredBranch(ctx, excludeTypes, func(conn *sql.Conn, refspec string) error {
-				_, err := conn.ExecContext(ctx, "CALL DOLT_PUSH(?, ?)", peer, refspec)
-				return err
-			})
-		})
+	return s.publishFilteredBranch(ctx, excludeTypes, func(refspec string) error {
+		return s.pushRefToPeer(ctx, peer, refspec)
 	})
 }
 
-func (s *DoltStore) publishFilteredBranch(ctx context.Context, excludeTypes []string, push func(*sql.Conn, string) error) error {
+func (s *DoltStore) publishFilteredBranch(ctx context.Context, excludeTypes []string, push func(string) error) error {
 	// Pin a single connection for session-scoped branch operations.
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("federation filter: acquire connection: %w", err)
 	}
 	defer conn.Close()
-	unlock, err := schema.AcquirePublicationLock(ctx, conn)
-	if err != nil {
-		return err
-	}
-	defer unlock()
 
 	// Clean up any leftover staging branch from a previous failed run.
 	_, _ = conn.ExecContext(ctx, "CALL DOLT_BRANCH('-Df', ?)", federationStagingBranch)
@@ -407,10 +376,16 @@ func (s *DoltStore) publishFilteredBranch(ctx context.Context, excludeTypes []st
 		return fmt.Errorf("federation filter: create staging branch: %w", err)
 	}
 
-	// Ensure cleanup: restore original branch and delete staging.
+	// On failure restore the session before returning it to the pool. After
+	// restoring successfully, return the connection before transferring.
+	restored := false
 	defer func() {
-		_, _ = conn.ExecContext(ctx, "CALL DOLT_CHECKOUT(?)", s.branch)
-		_, _ = conn.ExecContext(ctx, "CALL DOLT_BRANCH('-Df', ?)", federationStagingBranch)
+		if !restored {
+			_, _ = conn.ExecContext(ctx, "CALL DOLT_CHECKOUT(?)", s.branch)
+			_, _ = conn.ExecContext(ctx, "CALL DOLT_BRANCH('-Df', ?)", federationStagingBranch)
+		} else {
+			_, _ = s.db.ExecContext(ctx, "CALL DOLT_BRANCH('-Df', ?)", federationStagingBranch)
+		}
 	}()
 
 	// Checkout staging branch.
@@ -477,10 +452,14 @@ func (s *DoltStore) publishFilteredBranch(ctx context.Context, excludeTypes []st
 	if err := versioncontrolops.CheckoutBranch(ctx, conn, s.branch); err != nil {
 		return fmt.Errorf("federation filter: restore branch %s: %w", s.branch, err)
 	}
+	restored = true
+	if err := conn.Close(); err != nil {
+		return err
+	}
 
 	// Push staging branch to peer, mapped to the peer's expected branch name.
 	refspec := federationStagingBranch + ":" + s.branch
-	return push(conn, refspec)
+	return push(refspec)
 }
 
 // isPeerGitProtocolRemote checks whether a specific peer remote URL uses the git wire
@@ -508,27 +487,36 @@ func (s *DoltStore) isPeerGitProtocolRemote(ctx context.Context, peer string) bo
 	return false
 }
 
-// doltCLIPushToPeer refuses subprocess publication of local tracking refs.
+// doltCLIPushToPeer transfers committed history to a peer.
 func (s *DoltStore) doltCLIPushToPeer(ctx context.Context, peer string, creds *remoteCredentials) error {
 	return s.doltCLIPushRefToPeer(ctx, peer, s.branch, creds)
 }
 
-// doltCLIPushRefToPeer refuses a subprocess that cannot own the publication fence.
 func (s *DoltStore) doltCLIPushRefToPeer(ctx context.Context, peer string, refspec string, creds *remoteCredentials) error {
-	return fmt.Errorf("CLI push to peer %s is unavailable: cannot guarantee the database publication lock for a separate process", peer)
+	if err := s.prePushFSCK(ctx); err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "dolt", "push", peer, refspec) // #nosec G204 -- fixed command with validated peer/refspec
+	cmd.Dir = s.CLIDir()
+	creds.applyToCmd(cmd)
+	applyNoGitHooksToCmd(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("failed to push to peer %s: %s: %w", peer, strings.TrimSpace(string(out)), err)
+	}
+	return nil
 }
 
-// doltCLIPullFromPeer refuses a subprocess that cannot own the publication fence.
-func (s *DoltStore) doltCLIPullFromPeer(ctx context.Context, peer string, creds *remoteCredentials) error {
-	// A separate process can outlive this process or its SQL session and
-	// continue mutating after the server has released the named lock.
-	// Do not start a managed pull whose publication scope cannot be held.
-	return fmt.Errorf("CLI pull from peer %s is unavailable: cannot guarantee the database publication lock for a separate process", peer)
-}
-
-// doltCLIFetchFromPeer refuses a subprocess that updates local tracking refs.
-func (s *DoltStore) doltCLIFetchFromPeer(ctx context.Context, peer string, creds *remoteCredentials) error {
-	return fmt.Errorf("CLI fetch from peer %s is unavailable: cannot guarantee the database publication lock for a separate process", peer)
+func (s *DoltStore) doltCLIFetchFromPeer(ctx context.Context, peer string, creds *remoteCredentials, branches ...string) error {
+	args := append([]string{"fetch", peer}, branches...)
+	cmd := exec.CommandContext(ctx, "dolt", args...) // #nosec G204 -- fixed command with validated peer and branch
+	cmd.Dir = s.CLIDir()
+	creds.applyToCmd(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("failed to fetch from peer %s: %s: %w", peer, strings.TrimSpace(string(out)), err)
+	}
+	return nil
 }
 
 // SyncResult is an alias for storage.SyncResult.

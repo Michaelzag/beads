@@ -19,30 +19,31 @@ import (
 func TestPublicationParticipation(t *testing.T) {
 	root := filepath.Join("..", "..", "..")
 	allowed := map[string]string{
-		"cmd/bd/doctor/fix/validation.go:OrphanedDependencies":            "schema.AcquirePublicationLock",
-		"cmd/bd/doctor/fix/validation.go:ChildParentDependencies":         "schema.AcquirePublicationLock",
-		"internal/doltserver/doltserver.go:flushDatabase":                 "schema.AcquirePublicationLock",
-		"internal/storage/dolt/close_claim.go:CloseClaim":                 "withSeatPublicationTx",
-		"internal/storage/dolt/ephemeral_routing.go:doltAddAndCommitInTx": "", // only called inside fenced transactions
-		"internal/storage/dolt/federation.go:publishFilteredBranch":       "schema.AcquirePublicationLock",
-		"internal/storage/dolt/issues.go:ReleaseClaimWithResult":          "withRetryTx",
-		"internal/storage/dolt/store.go:Commit":                           "beginPublicationTx",
-		"internal/storage/dolt/store.go:CommitWithConfig":                 "schema.AcquirePublicationLock",
-		"internal/storage/dolt/store.go:tryAutoResolveMetadataConflicts":  "", // pullWithAutoResolve owns the pin and lock
-		"internal/storage/embeddeddolt/close_claim.go:CloseClaim":         "",
-		"internal/storage/embeddeddolt/issues.go:ClaimAssignedIssue":      "",
-		"internal/storage/embeddeddolt/issues.go:ReleaseClaimWithResult":  "",
-		"internal/storage/embeddeddolt/version_control.go:Commit":         "",
-		"internal/storage/issueops/config_metadata.go:PublishConfigInTx":  "",
-		"internal/storage/issueops/config_metadata.go:CommitAllInTx":      "",
-		"internal/storage/schema/schema.go:MigrateUp":                     "",
-		"internal/storage/schema/schema.go:stageSchemaTables":             "",
-		"internal/storage/uow/doltserver_tx.go:Commit":                    "",
-		"internal/storage/domain/db/dolt.go:Add":                          "",
-		"internal/storage/domain/db/dolt.go:Commit":                       "",
-		"internal/storage/versioncontrolops/commit.go:StageAndCommit":     "",
-		"internal/storage/versioncontrolops/compact.go:Compact":           "",
-		"internal/storage/versioncontrolops/flatten.go:Flatten":           "",
+		"cmd/bd/doctor/fix/validation.go:OrphanedDependencies":               "schema.AcquirePublicationLock",
+		"cmd/bd/doctor/fix/validation.go:ChildParentDependencies":            "schema.AcquirePublicationLock",
+		"internal/doltserver/doltserver.go:flushDatabase":                    "schema.AcquirePublicationLock",
+		"internal/storage/dolt/close_claim.go:CloseClaim":                    "withSeatPublicationTx",
+		"internal/storage/dolt/ephemeral_routing.go:doltAddAndCommitInTx":    "", // only called inside fenced transactions
+		"internal/storage/dolt/federation.go:publishFilteredBranch":          "", // isolated temporary branch working set, see TestFilteredPushStagedMainIsolation
+		"internal/storage/dolt/issues.go:ReleaseClaimWithResult":             "withRetryTx",
+		"internal/storage/dolt/store.go:Commit":                              "beginPublicationTx",
+		"internal/storage/dolt/store.go:CommitWithConfig":                    "schema.AcquirePublicationLock",
+		"internal/storage/dolt/store.go:tryAutoResolveMetadataConflicts":     "", // mergeFetched owns the pin and lock
+		"internal/storage/embeddeddolt/close_claim.go:CloseClaim":            "",
+		"internal/storage/embeddeddolt/issues.go:ClaimAssignedIssue":         "",
+		"internal/storage/embeddeddolt/issues.go:ReleaseClaimWithResult":     "",
+		"internal/storage/embeddeddolt/version_control.go:Commit":            "",
+		"internal/storage/embeddeddolt/version_control.go:MergeWithStrategy": "withPublicationDBConn",
+		"internal/storage/issueops/config_metadata.go:PublishConfigInTx":     "",
+		"internal/storage/issueops/config_metadata.go:CommitAllInTx":         "",
+		"internal/storage/schema/schema.go:MigrateUp":                        "",
+		"internal/storage/schema/schema.go:stageSchemaTables":                "",
+		"internal/storage/uow/doltserver_tx.go:Commit":                       "",
+		"internal/storage/domain/db/dolt.go:Add":                             "",
+		"internal/storage/domain/db/dolt.go:Commit":                          "",
+		"internal/storage/versioncontrolops/commit.go:StageAndCommit":        "",
+		"internal/storage/versioncontrolops/compact.go:Compact":              "",
+		"internal/storage/versioncontrolops/flatten.go:Flatten":              "",
 	}
 	files := make(map[string]string)
 	for _, dir := range []string{"cmd", "internal"} {
@@ -121,8 +122,9 @@ func TestPublicationParticipation(t *testing.T) {
 	before(dolt+"issues.go", "CreateIssuesWithFullOptions", "lockPublication", "withRetryTx")
 	before(dolt+"dependencies.go", "AddDependency", "lockPublication", "withRetryTx")
 	before(dolt+"dependencies.go", "RemoveDependency", "lockPublication", "tx, finish")
-	before(dolt+"federation.go", "publishFilteredBranch", "schema.AcquirePublicationLock", "conn.BeginTx")
-	before(dolt+"store.go", "pullWithAutoResolve", "schema.AcquirePublicationLock", "conn.BeginTx")
+	before(dolt+"federation.go", "publishFilteredBranch", "versioncontrolops.CheckoutBranch(ctx, conn, federationStagingBranch)", "conn.BeginTx")
+	before(dolt+"store.go", "mergeFetched", "schema.AcquirePublicationLock", "conn.BeginTx")
+	before("internal/storage/embeddeddolt/version_control.go", "pullOnConn", "schema.AcquirePublicationLock", "DOLT_MERGE")
 	before(dolt+"store.go", "CommitExplicit", "withRetryTx", "issueops.CommitAllInTx")
 	before(dolt+"config.go", "PublishConfig", "withRetryTx", "issueops.PublishConfigInTx")
 	before(dolt+"store.go", "doltAddAndCommit", "beginPublicationTx", "s.doltAddAndCommitInTx")
