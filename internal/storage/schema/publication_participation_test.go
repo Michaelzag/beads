@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -19,33 +18,102 @@ import (
 func TestPublicationParticipation(t *testing.T) {
 	root := filepath.Join("..", "..", "..")
 	allowed := map[string]string{
-		"cmd/bd/doctor/fix/validation.go:OrphanedDependencies":               "schema.AcquirePublicationLock",
-		"cmd/bd/doctor/fix/validation.go:ChildParentDependencies":            "schema.AcquirePublicationLock",
-		"internal/doltserver/doltserver.go:flushDatabase":                    "schema.AcquirePublicationLock",
-		"internal/storage/dolt/close_claim.go:CloseClaim":                    "withSeatPublicationTx",
-		"internal/storage/dolt/ephemeral_routing.go:doltAddAndCommitInTx":    "", // only called inside fenced transactions
-		"internal/storage/dolt/federation.go:publishFilteredBranch":          "", // isolated temporary branch working set, see TestFilteredPushStagedMainIsolation
-		"internal/storage/dolt/issues.go:ReleaseClaimWithResult":             "withRetryTx",
-		"internal/storage/dolt/store.go:Commit":                              "beginPublicationTx",
-		"internal/storage/dolt/store.go:CommitWithConfig":                    "schema.AcquirePublicationLock",
-		"internal/storage/dolt/store.go:tryAutoResolveMetadataConflicts":     "", // mergeFetched owns the pin and lock
-		"internal/storage/embeddeddolt/close_claim.go:CloseClaim":            "",
-		"internal/storage/embeddeddolt/issues.go:ClaimAssignedIssue":         "",
-		"internal/storage/embeddeddolt/issues.go:ReleaseClaimWithResult":     "",
-		"internal/storage/embeddeddolt/version_control.go:Commit":            "",
-		"internal/storage/embeddeddolt/version_control.go:MergeWithStrategy": "withPublicationDBConn",
-		"internal/storage/issueops/config_metadata.go:PublishConfigInTx":     "",
-		"internal/storage/issueops/config_metadata.go:CommitAllInTx":         "",
-		"internal/storage/schema/schema.go:MigrateUp":                        "",
-		"internal/storage/schema/schema.go:stageSchemaTables":                "",
-		"internal/storage/uow/doltserver_tx.go:Commit":                       "",
-		"internal/storage/domain/db/dolt.go:Add":                             "",
-		"internal/storage/domain/db/dolt.go:Commit":                          "",
-		"internal/storage/versioncontrolops/commit.go:StageAndCommit":        "",
-		"internal/storage/versioncontrolops/compact.go:Compact":              "",
-		"internal/storage/versioncontrolops/flatten.go:Flatten":              "",
+		"cmd/bd/doctor/fix/validation.go:OrphanedDependencies":                   "schema.AcquirePublicationLock",
+		"cmd/bd/doctor/fix/validation.go:ChildParentDependencies":                "schema.AcquirePublicationLock",
+		"internal/doltserver/doltserver.go:flushDatabase":                        "schema.AcquirePublicationLock",
+		"internal/storage/dolt/close_claim.go:CloseClaim":                        "withSeatPublicationTx",
+		"internal/storage/dolt/ephemeral_routing.go:doltAddAndCommitInTx":        "", // only called inside fenced transactions
+		"internal/storage/dolt/federation.go:publishFilteredBranch":              "", // isolated temporary branch working set, see TestFilteredPushStagedMainIsolation
+		"internal/storage/dolt/issues.go:ReleaseClaimWithResult":                 "withRetryTx",
+		"internal/storage/dolt/store.go:Commit":                                  "beginPublicationTx",
+		"internal/storage/dolt/store.go:CommitWithConfig":                        "schema.AcquirePublicationLock",
+		"internal/storage/dolt/store.go:tryAutoResolveMetadataConflicts":         "", // mergeFetched owns the pin and lock
+		"internal/storage/embeddeddolt/close_claim.go:CloseClaim":                "",
+		"internal/storage/embeddeddolt/issues.go:ClaimAssignedIssue":             "",
+		"internal/storage/embeddeddolt/issues.go:ReleaseClaimWithResult":         "",
+		"internal/storage/embeddeddolt/version_control.go:Commit":                "",
+		"internal/storage/embeddeddolt/version_control.go:MergeWithStrategy":     "withPublicationDBConn",
+		"internal/storage/issueops/config_metadata.go:PublishConfigInTx":         "",
+		"internal/storage/issueops/config_metadata.go:CommitAllInTx":             "",
+		"internal/storage/embeddeddolt/version_control.go:pullOnConn":            "schema.AcquirePublicationLock",
+		"internal/storage/dolt/store.go:mergeFetched":                            "schema.AcquirePublicationLock",
+		"internal/storage/schema/schema.go:unstagePreExistingTables":             "",
+		"internal/storage/versioncontrolops/branches.go:CheckoutBranch":          "",
+		"internal/storage/versioncontrolops/version_control.go:Merge":            "",
+		"internal/storage/versioncontrolops/version_control.go:ResolveConflicts": "",
+		"internal/storage/schema/schema.go:MigrateUp":                            "",
+		"internal/storage/schema/schema.go:stageSchemaTables":                    "",
+		"internal/storage/uow/doltserver_tx.go:Commit":                           "",
+		"internal/storage/domain/db/dolt.go:Add":                                 "",
+		"internal/storage/domain/db/dolt.go:Commit":                              "",
+		"internal/storage/versioncontrolops/commit.go:StageAndCommit":            "",
+		"internal/storage/versioncontrolops/compact.go:Compact":                  "",
+		"internal/storage/versioncontrolops/flatten.go:Flatten":                  "",
+		"internal/storage/dolt/store.go:CommitExplicit":                          "withRetryTx",
+		"internal/storage/dolt/store.go:Merge":                                   "lockPublication",
+		"internal/storage/dolt/store.go:Checkout":                                "lockPublication",
+		"internal/storage/dolt/store.go:Compact":                                 "schema.AcquirePublicationLock",
+		"internal/storage/dolt/store.go:Flatten":                                 "schema.AcquirePublicationLock",
+		"internal/storage/dolt/history.go:ResolveConflicts":                      "lockPublication",
+		"internal/storage/dolt/config.go:PublishConfig":                          "withRetryTx",
+		"internal/storage/dolt/transaction.go:runDoltTransaction":                "schema.AcquirePublicationLock",
+		"internal/storage/embeddeddolt/version_control.go:CommitExplicit":        "",
+		"internal/storage/embeddeddolt/version_control.go:Merge":                 "withPublicationDBConn",
+		"internal/storage/embeddeddolt/version_control.go:Checkout":              "withPublicationDBConn",
+		"internal/storage/embeddeddolt/version_control.go:ResolveConflicts":      "withPublicationDBConn",
+		"internal/storage/embeddeddolt/transaction.go:commitTransactionHistory":  "",
+		"internal/storage/embeddeddolt/config_metadata.go:PublishConfig":         "",
+		"internal/storage/embeddeddolt/store.go:Compact":                         "",
+		"internal/storage/embeddeddolt/store.go:Flatten":                         "",
+		"internal/storage/embeddeddolt/store.go:ApplySchemaMigrations":           "",
+		"internal/storage/embeddeddolt/store.go:initSchema":                      "",
+		"internal/storage/schema/schema.go:unstageIgnoredTables":                 "",
+		"internal/storage/schema/lock.go:MigrateUpWithLock":                      "AcquireMigrationLock",
+	}
+	// Method dispatch through storage interfaces is covered by the runtime
+	// concurrency matrix rather than this syntactic caller check.
+	inheritedMethods := map[string]string{
+		"internal/storage/dolt/ephemeral_routing.go:doltAddAndCommitInTx":       "private method; callers own the transaction",
+		"internal/storage/dolt/federation.go:publishFilteredBranch":             "temporary branch",
+		"internal/storage/dolt/store.go:tryAutoResolveMetadataConflicts":        "private method; mergeFetched owns the lock",
+		"internal/storage/embeddeddolt/close_claim.go:CloseClaim":               "reached through the storage interface; covered by the runtime concurrency matrix",
+		"internal/storage/embeddeddolt/issues.go:ClaimAssignedIssue":            "reached through the storage interface; covered by the runtime concurrency matrix",
+		"internal/storage/embeddeddolt/issues.go:ReleaseClaimWithResult":        "reached through the storage interface; covered by the runtime concurrency matrix",
+		"internal/storage/embeddeddolt/version_control.go:Commit":               "reached through the storage interface; covered by the runtime concurrency matrix",
+		"internal/storage/uow/doltserver_tx.go:Commit":                          "reached through the storage interface; covered by the runtime concurrency matrix",
+		"internal/storage/domain/db/dolt.go:Add":                                "reached through the storage interface; covered by the runtime concurrency matrix",
+		"internal/storage/domain/db/dolt.go:Commit":                             "reached through the storage interface; covered by the runtime concurrency matrix",
+		"internal/storage/embeddeddolt/version_control.go:CommitExplicit":       "embedded exclusive flock; interface dispatch covered by runtime concurrency matrix",
+		"internal/storage/embeddeddolt/transaction.go:commitTransactionHistory": "embedded exclusive flock; private method",
+		"internal/storage/embeddeddolt/config_metadata.go:PublishConfig":        "embedded exclusive flock; interface dispatch covered by runtime concurrency matrix",
+		"internal/storage/embeddeddolt/store.go:Compact":                        "embedded exclusive flock; interface dispatch covered by runtime concurrency matrix",
+		"internal/storage/embeddeddolt/store.go:Flatten":                        "embedded exclusive flock; interface dispatch covered by runtime concurrency matrix",
+		"internal/storage/embeddeddolt/store.go:ApplySchemaMigrations":          "embedded exclusive flock; interface dispatch covered by runtime concurrency matrix",
+		"internal/storage/embeddeddolt/store.go:initSchema":                     "embedded exclusive flock; private method",
+	}
+	unfencedByDesign := map[string]string{
+		"internal/storage/dolt/federation.go:pushRefToPeer":            "transfer",
+		"internal/storage/dolt/federation.go:PullFrom":                 "transfer",
+		"internal/storage/dolt/federation.go:Fetch":                    "transfer",
+		"internal/storage/dolt/store.go:pushToRemote":                  "transfer",
+		"internal/storage/dolt/store.go:pullFromRemote":                "transfer",
+		"internal/storage/dolt/store.go:AddRemote":                     "refs",
+		"internal/storage/embeddeddolt/version_control.go:AddRemote":   "refs",
+		"internal/storage/issueops/federation.go:AddRemoteIfNotExists": "refs",
+		"cmd/bd/doctor/fix/remotes.go:RemoteConsistency":               "refs",
+		"internal/storage/versioncontrolops/branches.go:CreateBranch":  "refs",
+		"internal/storage/versioncontrolops/branches.go:DeleteBranch":  "refs",
+		"internal/storage/versioncontrolops/remotes.go:RemoveRemote":   "refs",
+		"internal/storage/versioncontrolops/remotes.go:Fetch":          "transfer",
+		"internal/storage/versioncontrolops/remotes.go:Push":           "transfer",
+		"internal/storage/versioncontrolops/remotes.go:ForcePush":      "transfer",
+		"internal/storage/versioncontrolops/gc.go:DoltGC":              "maintenance",
+		"internal/storage/versioncontrolops/clone.go:DoltClone":        "new-database",
+		"internal/storage/versioncontrolops/remotes.go:Pull":           "unreachable",
 	}
 	files := make(map[string]string)
+	parsed := make(map[string]*ast.File)
+	fset := token.NewFileSet()
 	for _, dir := range []string{"cmd", "internal"} {
 		err := filepath.WalkDir(filepath.Join(root, dir), func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") || strings.Contains(path, "/testutil/") {
@@ -59,45 +127,25 @@ func TestPublicationParticipation(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			fset := token.NewFileSet()
 			file, err := parser.ParseFile(fset, path, src, 0)
 			if err != nil {
 				return err
 			}
+			rel = filepath.ToSlash(rel)
+			parsed[rel] = file
 			for _, decl := range file.Decls {
-				fn, ok := decl.(*ast.FuncDecl)
-				if !ok || fn.Body == nil {
-					continue
+				if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+					files[rel+":"+fn.Name.Name] = string(src[fset.Position(fn.Body.Pos()).Offset:fset.Position(fn.Body.End()).Offset])
 				}
-				key := filepath.ToSlash(rel) + ":" + fn.Name.Name
-				body := string(src[fset.Position(fn.Body.Pos()).Offset:fset.Position(fn.Body.End()).Offset])
-				files[key] = body
-				ast.Inspect(fn.Body, func(n ast.Node) bool {
-					literal, ok := n.(*ast.BasicLit)
-					if !ok || literal.Kind != token.STRING {
-						return true
-					}
-					value, unquoteErr := strconv.Unquote(literal.Value)
-					if unquoteErr != nil {
-						return true
-					}
-					value = strings.ToUpper(value)
-					if strings.Contains(value, "DOLT_ADD(") || strings.Contains(value, "DOLT_COMMIT(") || value == "DOLT_ADD" || value == "DOLT_COMMIT" {
-						guard, ok := allowed[key]
-						if !ok {
-							t.Errorf("unreviewed publication site: %s", fset.Position(literal.Pos()))
-						} else if guard != "" && !strings.Contains(body, guard) {
-							t.Errorf("publication scope missing %s in %s", guard, key)
-						}
-					}
-					return true
-				})
 			}
 			return nil
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+	for _, violation := range publicationViolations(fset, parsed, allowed, unfencedByDesign, inheritedMethods) {
+		t.Error(violation)
 	}
 	// Require the actual guard to precede the transaction/snapshot, including
 	// two-phase writes. This catches the tempting regression of taking the
