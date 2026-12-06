@@ -44,7 +44,7 @@ const (
 
 	provenanceFixtureColumns = `id, issue_id, event_type, actor, old_value, new_value, comment,
 		DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s'),
-		repository_id, project_id, provenance_version, provenance_signature`
+		repository_id, project_id, provenance_version, provenance_signature, provenance_issue_id`
 	provenanceFixtureNativeColumns = `id, issue_id, event_type, actor, old_value, new_value, comment,
 		DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s')`
 )
@@ -55,7 +55,7 @@ type provenanceFixtureRow struct {
 	ID, IssueID, EventType, Actor, CreatedAt string
 	OldValue, NewValue, Comment              sql.NullString
 	RepositoryID, Version                    sql.NullInt64
-	ProjectID                                sql.NullString
+	ProjectID, ProvenanceIssueID             sql.NullString
 	Signature                                []byte
 }
 
@@ -96,7 +96,6 @@ func TestEventProvenanceNativeWritersOnDolt(t *testing.T) {
 	f := newProvenanceFixture(t, mode)
 	historical := f.migrateWithHistoricalRow()
 	pinned, legacy := f.writeLegacyRows()
-	var insertionHash string
 	switch mode {
 	case "missing-key":
 		f.runMissingKey()
@@ -104,10 +103,11 @@ func TestEventProvenanceNativeWritersOnDolt(t *testing.T) {
 		f.runInterleavedRepositories()
 		f.runUnprovableInputs()
 		f.runRollback()
-		insertionHash = f.runRename()
+		f.runRename()
+		f.runDeferredRename()
 	}
 	f.checkNoBackfill(historical, pinned, legacy)
-	f.checkEventTables(insertionHash)
+	f.checkEventTables()
 }
 
 func newProvenanceFixture(t *testing.T, mode string) *provenanceFixture {
@@ -179,7 +179,7 @@ func newProvenanceFixture(t *testing.T, mode string) *provenanceFixture {
 	return f
 }
 
-// checkSchema pins the durable column contract: four nullable provenance
+// checkSchema pins the durable column contract: five nullable provenance
 // columns with no default, and the native UUID default on id.
 func (f *provenanceFixture) checkSchema() {
 	f.t.Helper()
@@ -188,6 +188,7 @@ func (f *provenanceFixture) checkSchema() {
 		"project_id":           "varchar(36)",
 		"provenance_version":   "int",
 		"provenance_signature": "varbinary(64)",
+		"provenance_issue_id":  "varchar(255)",
 	}
 	rows, err := f.conn.QueryContext(f.ctx, `
 		SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
@@ -262,16 +263,21 @@ func (f *provenanceFixture) migrateWithHistoricalRow() provenanceFixtureRow {
 	}
 	if n := f.count(f.conn, `SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
 		WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'events'
-		AND COLUMN_NAME IN ('repository_id', 'project_id', 'provenance_version', 'provenance_signature')`); n != 0 {
+		AND COLUMN_NAME IN ('repository_id', 'project_id', 'provenance_version', 'provenance_signature', 'provenance_issue_id')`); n != 0 {
 		f.t.Fatalf("pre-0052 events already has %d provenance columns", n)
 	}
 
 	tx := f.begin()
+	f.commit(tx, "fixture: schema 0051 before historical row")
+	var preHistorical, historicalHash, migratedHash string
+	f.must(f.conn.QueryRowContext(f.ctx, "SELECT DOLT_HASHOF('HEAD')").Scan(&preHistorical))
+	tx = f.begin()
 	f.insertIssue(tx, "bd-prov-main", provenanceFixtureRepoA, "triage")
 	// The exact statement the pinned writer used for comment events.
 	f.exec(tx, `INSERT INTO events (issue_id, event_type, actor, comment) VALUES (?, ?, ?, ?)`,
 		"bd-prov-main", types.EventCommented, "historical", "pinned writer row")
 	f.commit(tx, "fixture: historical row on schema 0051")
+	f.must(f.conn.QueryRowContext(f.ctx, "SELECT DOLT_HASHOF('HEAD')").Scan(&historicalHash))
 	var historical provenanceFixtureRow
 	f.must(f.conn.QueryRowContext(f.ctx, "SELECT "+provenanceFixtureNativeColumns+" FROM events AS OF 'HEAD' WHERE actor = 'historical'").
 		Scan(&historical.ID, &historical.IssueID, &historical.EventType, &historical.Actor,
@@ -292,6 +298,36 @@ func (f *provenanceFixture) migrateWithHistoricalRow() provenanceFixtureRow {
 	f.expectNull(migrated)
 	if !reflect.DeepEqual(historical, migrated) {
 		f.t.Fatalf("committed migration changed historical row: %+v -> %+v", historical, migrated)
+	}
+
+	// The project-wide reader still selects the original eight columns,
+	// even when the commits it consumes straddle the new column schema.
+	f.must(f.conn.QueryRowContext(f.ctx, "SELECT DOLT_HASHOF('HEAD')").Scan(&migratedHash))
+	if migratedHash == historicalHash {
+		f.t.Fatal("0052 did not produce a new Dolt HEAD")
+	}
+	var snapshot provenanceFixtureRow
+	f.must(f.conn.QueryRowContext(f.ctx, "SELECT "+provenanceFixtureNativeColumns+" FROM events AS OF '"+historicalHash+"' WHERE actor = 'historical'").
+		Scan(&snapshot.ID, &snapshot.IssueID, &snapshot.EventType, &snapshot.Actor,
+			&snapshot.OldValue, &snapshot.NewValue, &snapshot.Comment, &snapshot.CreatedAt))
+	if !reflect.DeepEqual(snapshot, historical) {
+		f.t.Fatalf("native historical projection changed across migration: %+v -> %+v", historical, snapshot)
+	}
+	const nativeDiff = `SELECT to_id, to_issue_id, to_event_type, to_actor, to_old_value, to_new_value, to_comment,
+		DATE_FORMAT(to_created_at, '%Y-%m-%d %H:%i:%s') FROM dolt_diff(?, ?, 'events') WHERE diff_type = 'added'`
+	var added provenanceFixtureRow
+	f.must(f.conn.QueryRowContext(f.ctx, nativeDiff+" AND from_id IS NULL AND to_id = ?", preHistorical, migratedHash, historical.ID).
+		Scan(&added.ID, &added.IssueID, &added.EventType, &added.Actor,
+			&added.OldValue, &added.NewValue, &added.Comment, &added.CreatedAt))
+	if !reflect.DeepEqual(added, historical) {
+		f.t.Fatalf("native addition spanning 0052 changed original payload: %+v -> %+v", historical, added)
+	}
+	const addedCount = "SELECT COUNT(*) FROM dolt_diff(?, ?, 'events') WHERE diff_type = 'added'"
+	if n := f.count(f.conn, addedCount, preHistorical, migratedHash); n != 1 {
+		f.t.Fatalf("native diff spanning historical event and migration returned %d adds, want one", n)
+	}
+	if n := f.count(f.conn, addedCount, historicalHash, migratedHash); n != 0 {
+		f.t.Fatalf("0052-only diff returned %d spurious native event adds", n)
 	}
 	return historical
 }
@@ -415,55 +451,55 @@ func (f *provenanceFixture) runInterleavedRepositories() {
 	const issue, overlap, peer = "bd-prov-main", "bd-prov-overlap", "bd-prov-unmapped"
 	type step struct {
 		actor      string
-		repository int64 // 0: all four fields must be NULL
+		repository int64 // 0: all five fields must be NULL
 	}
 	var steps []step
 	lo := f.now(f.conn)
 	tx := f.begin()
-	record := func(actor string, repository int64) {
+	record := func(actor string, repository int64, issueID string) {
 		f.t.Helper()
 		r := f.read(tx, "events", actor)
 		if repository == 0 {
 			f.expectNull(r)
 		} else {
-			f.expectAttributed(r, repository)
+			f.expectAttributed(r, repository, issueID)
 		}
 		steps = append(steps, step{actor, repository})
 	}
 
 	// Repository A, then the A->B relabel, then repository B.
 	f.update(tx, issue, "edit A", "edit-A")
-	record("edit-A", provenanceFixtureIDA)
+	record("edit-A", provenanceFixtureIDA, issue)
 	f.must(AddCommentEventInTx(f.ctx, tx, issue, "comment-A-empty", ""))
-	record("comment-A-empty", provenanceFixtureIDA)
+	record("comment-A-empty", provenanceFixtureIDA, issue)
 	f.must(RemoveLabelInTx(f.ctx, tx, "labels", "events", issue, provenanceFixtureRepoA, "remove-A"))
-	record("remove-A", 0)
+	record("remove-A", 0, issue)
 	f.must(AddCommentEventInTx(f.ctx, tx, issue, "comment-no-repo", "between repositories"))
-	record("comment-no-repo", 0)
+	record("comment-no-repo", 0, issue)
 	f.must(AddLabelInTx(f.ctx, tx, "labels", "events", issue, provenanceFixtureRepoB, "add-B"))
-	record("add-B", 0)
+	record("add-B", 0, issue)
 	f.must(AddLabelInTx(f.ctx, tx, "labels", "events", issue, "reviewed", "label-B"))
-	record("label-B", provenanceFixtureIDB)
+	record("label-B", provenanceFixtureIDB, issue)
 	f.update(tx, issue, "edit B", "edit-B")
-	record("edit-B", provenanceFixtureIDB)
+	record("edit-B", provenanceFixtureIDB, issue)
 	f.close(tx, issue, "done in B", "close-B")
-	record("close-B", provenanceFixtureIDB)
+	record("close-B", provenanceFixtureIDB, issue)
 
 	// Overlapping transition: B is added before A is removed.
 	f.must(AddLabelInTx(f.ctx, tx, "labels", "events", overlap, provenanceFixtureRepoB, "overlap-add-B"))
-	record("overlap-add-B", 0)
+	record("overlap-add-B", 0, overlap)
 	f.must(AddCommentEventInTx(f.ctx, tx, overlap, "overlap-both", "two primary labels"))
-	record("overlap-both", 0)
+	record("overlap-both", 0, overlap)
 	f.must(RemoveLabelInTx(f.ctx, tx, "labels", "events", overlap, provenanceFixtureRepoA, "overlap-remove-A"))
-	record("overlap-remove-A", 0)
+	record("overlap-remove-A", 0, overlap)
 	f.must(AddCommentEventInTx(f.ctx, tx, overlap, "overlap-B", "only B remains"))
-	record("overlap-B", provenanceFixtureIDB)
+	record("overlap-B", provenanceFixtureIDB, overlap)
 
 	// The same native writers on an unmapped issue: identical payloads.
 	f.must(AddLabelInTx(f.ctx, tx, "labels", "events", peer, "reviewed", "peer-label"))
-	record("peer-label", 0)
+	record("peer-label", 0, peer)
 	f.must(AddCommentEventInTx(f.ctx, tx, peer, "peer-comment-empty", ""))
-	record("peer-comment-empty", 0)
+	record("peer-comment-empty", 0, peer)
 
 	// A non-durable wisp with a mapped repo label stays a native wisp event.
 	f.must(AddCommentEventInTx(f.ctx, tx, "bd-prov-wisp", "wisp-comment", "wisp stays native"))
@@ -521,7 +557,7 @@ func (f *provenanceFixture) runInterleavedRepositories() {
 }
 
 // runUnprovableInputs covers every untrusted or unprovable input: each case
-// still writes the native edit and comment events, with all four fields NULL.
+// still writes the native edit and comment events, with all five fields NULL.
 func (f *provenanceFixture) runUnprovableInputs() {
 	f.t.Helper()
 	both := []provenanceFixtureEntry{{provenanceFixtureRepoA, provenanceFixtureIDA}, {provenanceFixtureRepoB, provenanceFixtureIDB}}
@@ -574,7 +610,7 @@ func (f *provenanceFixture) runRollback() {
 	tx := f.begin()
 	f.must(AddCommentEventInTx(f.ctx, tx, "bd-prov-main", "rollback", "not durable"))
 	r := f.read(tx, "events", "rollback")
-	f.expectAttributed(r, provenanceFixtureIDB)
+	f.expectAttributed(r, provenanceFixtureIDB, "bd-prov-main")
 	f.must(tx.Rollback())
 	for _, from := range []string{"events", "events AS OF 'HEAD'"} {
 		if n := f.count(f.conn, "SELECT COUNT(*) FROM "+from+" WHERE actor = 'rollback' OR id = ?", r.ID); n != 0 {
@@ -586,7 +622,7 @@ func (f *provenanceFixture) runRollback() {
 // runRename proves that a native rename preserves the original insertion
 // snapshot, even though the events foreign key cascades in the current row.
 // The modified row is not a fresh attributed event; the native rename is.
-func (f *provenanceFixture) runRename() string {
+func (f *provenanceFixture) runRename() {
 	f.t.Helper()
 	const oldID, newID = "bd-prov-rename", "bd-prov-renamed"
 	const originalActor, renameActor = "before-rename", "native-rename"
@@ -604,7 +640,7 @@ func (f *provenanceFixture) runRename() string {
 	originalSource := "events AS OF '" + insertionHash + "'"
 	original := f.read(f.conn, originalSource, originalActor)
 	f.expectPayload(original, oldID, types.EventCommented, sql.NullString{}, sql.NullString{}, present("signed before rename"))
-	f.expectAttributed(original, provenanceFixtureIDA)
+	f.expectAttributed(original, provenanceFixtureIDA, oldID)
 	f.track(originalActor, provenanceFixtureIDA)
 
 	tx = f.begin()
@@ -620,27 +656,32 @@ func (f *provenanceFixture) runRename() string {
 	if snapshot := f.read(f.conn, originalSource, originalActor); !reflect.DeepEqual(snapshot, original) {
 		f.t.Fatalf("original insertion snapshot changed after rename: %+v -> %+v", original, snapshot)
 	}
+	f.expectAttributed(f.read(f.conn, originalSource, originalActor), provenanceFixtureIDA, oldID)
 	renameSource := "events AS OF '" + renameHash + "'"
 	wantCurrent := original
 	wantCurrent.IssueID = newID
 	if current := f.read(f.conn, renameSource, originalActor); !reflect.DeepEqual(current, wantCurrent) {
 		f.t.Fatalf("native cascade changed more than issue_id: got %+v, want %+v", current, wantCurrent)
 	}
+	f.expectAttributed(f.read(f.conn, renameSource, originalActor), provenanceFixtureIDA, oldID)
+	if current := f.read(f.conn, "events", originalActor); !reflect.DeepEqual(current, wantCurrent) {
+		f.t.Fatalf("live event differs from committed cascade: got %+v, want %+v", current, wantCurrent)
+	}
 	renamed := f.read(f.conn, renameSource, renameActor)
 	f.expectPayload(renamed, newID, types.EventType("renamed"), present(oldID), present(newID), sql.NullString{})
-	f.expectAttributed(renamed, provenanceFixtureIDA)
+	f.expectAttributed(renamed, provenanceFixtureIDA, newID)
 	f.track(renameActor, provenanceFixtureIDA)
 
 	// A feed of added events from commit diffs sees the original addition
 	// at its insertion hash, not the later in-place FK modification.
 	const diff = "SELECT COUNT(*) FROM dolt_diff(?, ?, 'events')"
-	if n := f.count(f.conn, diff+" WHERE diff_type = 'added' AND to_id = ? AND to_issue_id = ? AND from_id IS NULL", parent, insertionHash, original.ID, oldID); n != 1 {
+	if n := f.count(f.conn, diff+" WHERE diff_type = 'added' AND to_id = ? AND to_issue_id = ? AND to_provenance_issue_id = ? AND from_id IS NULL", parent, insertionHash, original.ID, oldID, oldID); n != 1 {
 		f.t.Fatalf("original signed event addition found %d times in insertion diff", n)
 	}
-	if n := f.count(f.conn, diff+" WHERE diff_type = 'modified' AND from_id = ? AND to_id = ? AND from_issue_id = ? AND to_issue_id = ?", insertionHash, renameHash, original.ID, original.ID, oldID, newID); n != 1 {
+	if n := f.count(f.conn, diff+" WHERE diff_type = 'modified' AND from_id = ? AND to_id = ? AND from_issue_id = ? AND to_issue_id = ? AND from_provenance_issue_id = ? AND to_provenance_issue_id = ?", insertionHash, renameHash, original.ID, original.ID, oldID, newID, oldID, oldID); n != 1 {
 		f.t.Fatalf("original signed event FK modification found %d times in rename diff", n)
 	}
-	if n := f.count(f.conn, diff+" WHERE diff_type = 'added' AND to_id = ? AND to_issue_id = ?", insertionHash, renameHash, renamed.ID, newID); n != 1 {
+	if n := f.count(f.conn, diff+" WHERE diff_type = 'added' AND to_id = ? AND to_issue_id = ? AND to_provenance_issue_id = ?", insertionHash, renameHash, renamed.ID, newID, newID); n != 1 {
 		f.t.Fatalf("native rename event addition found %d times in rename diff", n)
 	}
 	if n := f.count(f.conn, diff+" WHERE diff_type = 'added'", insertionHash, renameHash); n != 1 {
@@ -649,7 +690,117 @@ func (f *provenanceFixture) runRename() string {
 	if n := f.count(f.conn, diff, insertionHash, renameHash); n != 2 {
 		f.t.Fatalf("rename diff contains %d event changes, want one modification and one addition", n)
 	}
-	return insertionHash
+}
+
+// runDeferredRename exercises SQL commits that leave changes in Dolt's
+// working set until one later publication. The first committed addition of
+// each event must carry its insertion identity, not the final native FK.
+func (f *provenanceFixture) runDeferredRename() {
+	f.t.Helper()
+	const a, b, c = "bd-prov-deferred-a", "bd-prov-deferred-b", "bd-prov-deferred-c"
+	const editActor, renameBActor, renameCActor = "deferred/edit", "deferred/rename-b", "deferred/rename-c"
+	f.setMap(f.validMap())
+	tx := f.begin()
+	f.insertIssue(tx, a, provenanceFixtureRepoA)
+	f.commit(tx, "fixture: deferred rename setup")
+	var parent string
+	f.must(f.conn.QueryRowContext(f.ctx, "SELECT DOLT_HASHOF('HEAD')").Scan(&parent))
+
+	// Native SQL transaction commits must not publish any events to Dolt HEAD.
+	checkUnpublished := func() {
+		f.t.Helper()
+		var head string
+		f.must(f.conn.QueryRowContext(f.ctx, "SELECT DOLT_HASHOF('HEAD')").Scan(&head))
+		if head != parent {
+			f.t.Fatalf("SQL-only commit advanced Dolt HEAD from %q to %q", parent, head)
+		}
+		if n := f.count(f.conn, "SELECT COUNT(*) FROM events AS OF 'HEAD' WHERE actor IN (?, ?, ?)", editActor, renameBActor, renameCActor); n != 0 {
+			f.t.Fatalf("found %d prematurely published deferred events", n)
+		}
+	}
+
+	tx = f.begin()
+	f.update(tx, a, "deferred edit", editActor)
+	edited := f.read(tx, "events", editActor)
+	f.expectUpdatePayload(edited, a, a, "deferred edit")
+	f.expectAttributed(edited, provenanceFixtureIDA, a)
+	f.must(tx.Commit())
+	checkUnpublished()
+
+	tx = f.begin()
+	issue, err := GetIssueInTx(f.ctx, tx, a)
+	f.must(err)
+	f.must(UpdateIssueIDInTx(f.ctx, tx, a, b, issue, renameBActor))
+	renamedB := f.read(tx, "events", renameBActor)
+	f.expectPayload(renamedB, b, types.EventType("renamed"), present(a), present(b), sql.NullString{})
+	f.expectAttributed(renamedB, provenanceFixtureIDA, b)
+	f.must(tx.Commit())
+	checkUnpublished()
+
+	tx = f.begin()
+	issue, err = GetIssueInTx(f.ctx, tx, b)
+	f.must(err)
+	f.must(UpdateIssueIDInTx(f.ctx, tx, b, c, issue, renameCActor))
+	renamedC := f.read(tx, "events", renameCActor)
+	f.expectPayload(renamedC, c, types.EventType("renamed"), present(b), present(c), sql.NullString{})
+	f.expectAttributed(renamedC, provenanceFixtureIDA, c)
+	f.must(tx.Commit())
+	checkUnpublished()
+
+	// The three captured native UUIDs must now appear exactly once in the
+	// working set, all with the final native issue_id, without re-signing.
+	originals := []provenanceFixtureRow{edited, renamedB, renamedC}
+	seen := map[string]bool{}
+	for _, original := range originals {
+		if seen[original.ID] {
+			f.t.Fatalf("deferred native events reused UUID %s", original.ID)
+		}
+		seen[original.ID] = true
+		f.track(original.Actor, provenanceFixtureIDA)
+		wantCurrent := original
+		wantCurrent.IssueID = c
+		current := f.read(f.conn, "events", original.Actor)
+		if !reflect.DeepEqual(current, wantCurrent) {
+			f.t.Fatalf("deferred working event %q changed more than native issue_id: got %+v, want %+v", original.Actor, current, wantCurrent)
+		}
+		f.expectAttributed(current, provenanceFixtureIDA, original.IssueID)
+	}
+
+	// Publish the existing SQL working set, without writing any new events.
+	tx = f.begin()
+	f.commit(tx, "fixture: publish deferred edit and renames")
+	var publication, publicationParent string
+	f.must(f.conn.QueryRowContext(f.ctx, "SELECT DOLT_HASHOF('HEAD'), DOLT_HASHOF('HEAD~1')").Scan(&publication, &publicationParent))
+	if publication == parent || publicationParent != parent {
+		f.t.Fatalf("deferred publication %q parent %q, want one commit after %q", publication, publicationParent, parent)
+	}
+	const diff = "SELECT COUNT(*) FROM dolt_diff(?, ?, 'events')"
+	if n := f.count(f.conn, diff, parent, publication); n != len(originals) {
+		f.t.Fatalf("deferred publication contains %d event changes, want %d additions only", n, len(originals))
+	}
+	const addition = `SELECT to_id, to_issue_id, to_event_type, to_actor, to_old_value, to_new_value, to_comment,
+		DATE_FORMAT(to_created_at, '%Y-%m-%d %H:%i:%s'), to_repository_id, to_project_id,
+		to_provenance_version, to_provenance_signature, to_provenance_issue_id
+		FROM dolt_diff(?, ?, 'events') WHERE diff_type = 'added' AND from_id IS NULL AND to_id = ?`
+	for _, original := range originals {
+		if n := f.count(f.conn, diff+" WHERE diff_type = 'added' AND from_id IS NULL AND to_id = ?", parent, publication, original.ID); n != 1 {
+			f.t.Fatalf("original deferred event %q UUID %s has %d first additions, want one", original.Actor, original.ID, n)
+		}
+		wantCurrent := original
+		wantCurrent.IssueID = c
+		added := f.scan(f.conn.QueryRowContext(f.ctx, addition, parent, publication, original.ID).Scan)
+		if !reflect.DeepEqual(added, wantCurrent) {
+			f.t.Fatalf("deferred event %q addition differs from captured insertion (except native issue_id): got %+v, want %+v", original.Actor, added, wantCurrent)
+		}
+		f.expectAttributed(added, provenanceFixtureIDA, original.IssueID)
+		for _, source := range []string{"events", "events AS OF '" + publication + "'"} {
+			if persisted := f.read(f.conn, source, original.Actor); !reflect.DeepEqual(persisted, wantCurrent) {
+				f.t.Fatalf("deferred event %q in %s: got %+v, want %+v", original.Actor, source, persisted, wantCurrent)
+			}
+		}
+	}
+	// checkEventTables also compares the native feed by UUID to these
+	// persisted rows, which still expose C rather than the signed A/B/C IDs.
 }
 
 // checkNoBackfill proves the rows written before any mapping are unchanged.
@@ -665,11 +816,11 @@ func (f *provenanceFixture) checkNoBackfill(rows ...provenanceFixtureRow) {
 // checkEventTables checks every row this run wrote: the all-or-nothing
 // invariant, the exact attributed set, unique native UUIDs, and that the
 // unscoped native feed returns the stored rows unchanged.
-func (f *provenanceFixture) checkEventTables(insertionHash string) {
+func (f *provenanceFixture) checkEventTables() {
 	f.t.Helper()
 	if n := f.count(f.conn, `SELECT COUNT(*) FROM events WHERE NOT (
-		(repository_id IS NULL AND project_id IS NULL AND provenance_version IS NULL AND provenance_signature IS NULL) OR
-		(repository_id IS NOT NULL AND project_id IS NOT NULL AND provenance_version IS NOT NULL AND provenance_signature IS NOT NULL))`); n != 0 {
+		(repository_id IS NULL AND project_id IS NULL AND provenance_version IS NULL AND provenance_signature IS NULL AND provenance_issue_id IS NULL) OR
+		(repository_id IS NOT NULL AND project_id IS NOT NULL AND provenance_version IS NOT NULL AND provenance_signature IS NOT NULL AND provenance_issue_id IS NOT NULL))`); n != 0 {
 		f.t.Fatalf("%d events carry partial provenance", n)
 	}
 	rows, err := f.conn.QueryContext(f.ctx, "SELECT "+provenanceFixtureColumns+" FROM events")
@@ -684,19 +835,11 @@ func (f *provenanceFixture) checkEventTables(insertionHash string) {
 	for _, r := range stored {
 		if r.RepositoryID.Valid {
 			attributed[r.Actor] = r.RepositoryID.Int64
-			if r.Actor == "before-rename" && insertionHash != "" {
-				// The signature covers the issue_id at insertion, not the
-				// current row after the cascade. Validate that exact snapshot.
-				snapshot := f.read(f.conn, "events AS OF '"+insertionHash+"'", r.Actor)
-				f.expectAttributed(snapshot, f.attributed[r.Actor])
-				wantCurrent := snapshot
-				wantCurrent.IssueID = "bd-prov-renamed"
-				if !reflect.DeepEqual(r, wantCurrent) || f.verify(f.database, r) {
-					f.t.Fatalf("renamed current event must preserve the original tuple without re-signing: %+v", r)
-				}
-				continue
+			// The per-writer witnesses check the exact original identity;
+			// all current attributed rows must still verify after any cascade.
+			if !f.verify(f.database, r) {
+				f.t.Fatalf("current event %q no longer verifies: %+v", r.Actor, r)
 			}
-			f.expectAttributed(r, f.attributed[r.Actor])
 		}
 	}
 	if !reflect.DeepEqual(attributed, f.attributed) {
@@ -750,21 +893,22 @@ func (f *provenanceFixture) checkEventTables(insertionHash string) {
 			!reflect.DeepEqual(event.Comment, pointer(r.Comment)) {
 			f.t.Fatalf("unscoped native feed event %+v differs from stored row %+v", event, r)
 		}
+		delete(native, event.ID) // Each native UUID must appear exactly once in the feed.
 	}
 }
 
 // expectAttributed checks the exact persisted tuple and verifies the
 // signature independently from the returned row, then proves that changing
 // any signed column (including NULL versus empty) or the signature fails.
-func (f *provenanceFixture) expectAttributed(r provenanceFixtureRow, repository int64) {
+func (f *provenanceFixture) expectAttributed(r provenanceFixtureRow, repository int64, originalIssueID string) {
 	f.t.Helper()
 	if f.key == nil {
 		f.t.Fatalf("event %q: attribution expected without a provisioned key", r.Actor)
 	}
 	if r.RepositoryID != (sql.NullInt64{Int64: repository, Valid: true}) || r.ProjectID != present(provenanceFixtureProject) ||
-		r.Version != (sql.NullInt64{Int64: 1, Valid: true}) || len(r.Signature) != ed25519.SignatureSize {
-		f.t.Fatalf("event %q: provenance repository=%v project=%v version=%v signature=%d bytes, want repository %d project %s version 1 and %d bytes",
-			r.Actor, r.RepositoryID, r.ProjectID, r.Version, len(r.Signature), repository, provenanceFixtureProject, ed25519.SignatureSize)
+		r.Version != (sql.NullInt64{Int64: 1, Valid: true}) || r.ProvenanceIssueID != present(originalIssueID) || len(r.Signature) != ed25519.SignatureSize {
+		f.t.Fatalf("event %q: provenance repository=%v project=%v version=%v issue=%v signature=%d bytes, want repository %d project %s version 1 issue %s and %d bytes",
+			r.Actor, r.RepositoryID, r.ProjectID, r.Version, r.ProvenanceIssueID, len(r.Signature), repository, provenanceFixtureProject, originalIssueID, ed25519.SignatureSize)
 	}
 	if _, err := time.Parse(time.DateTime, r.CreatedAt); err != nil {
 		f.t.Fatalf("event %q: created_at %q is not database-native YYYY-MM-DD HH:MM:SS", r.Actor, r.CreatedAt)
@@ -786,7 +930,8 @@ func (f *provenanceFixture) expectAttributed(r provenanceFixtureRow, repository 
 	}
 	for name, tamper := range map[string]func(*provenanceFixtureRow){
 		"id":                   func(c *provenanceFixtureRow) { c.ID = uuid.NewString() },
-		"issue_id":             func(c *provenanceFixtureRow) { c.IssueID += "x" },
+		"provenance_issue_id":  func(c *provenanceFixtureRow) { c.ProvenanceIssueID.String += "x" },
+		"NULL preserved issue": func(c *provenanceFixtureRow) { c.ProvenanceIssueID = sql.NullString{} },
 		"event_type":           func(c *provenanceFixtureRow) { c.EventType += "x" },
 		"actor":                func(c *provenanceFixtureRow) { c.Actor += "x" },
 		"old_value":            func(c *provenanceFixtureRow) { toggle(&c.OldValue) },
@@ -805,12 +950,28 @@ func (f *provenanceFixture) expectAttributed(r provenanceFixtureRow, repository 
 			f.t.Fatalf("event %q: signature still verifies after tampering %s", r.Actor, name)
 		}
 	}
+	// The mutable native foreign key is not the identity in the signed tuple.
+	c := r
+	c.IssueID += "x"
+	if !f.verify(f.database, c) {
+		f.t.Fatalf("event %q: signature depends on the current native issue_id", r.Actor)
+	}
+	if r.ProvenanceIssueID.String != r.IssueID {
+		c = r
+		c.ProvenanceIssueID = present(r.IssueID)
+		if f.verify(f.database, c) {
+			f.t.Fatalf("event %q: current native issue_id can replace the original signed identity", r.Actor)
+		}
+	}
 }
 
 // verify is the independent reader: it rebuilds the signed bytes from the
 // stored row and the expected database, without writer helpers.
 func (f *provenanceFixture) verify(database string, r provenanceFixtureRow) bool {
 	f.t.Helper()
+	if !r.ProvenanceIssueID.Valid {
+		return false
+	}
 	value := func(s sql.NullString) any {
 		if !s.Valid {
 			return nil
@@ -818,7 +979,7 @@ func (f *provenanceFixture) verify(database string, r provenanceFixtureRow) bool
 		return s.String
 	}
 	payload, err := json.Marshal([]any{database, r.ProjectID.String, r.RepositoryID.Int64, int(r.Version.Int64),
-		r.ID, r.IssueID, r.EventType, r.Actor, value(r.OldValue), value(r.NewValue), value(r.Comment), r.CreatedAt})
+		r.ID, r.ProvenanceIssueID.String, r.EventType, r.Actor, value(r.OldValue), value(r.NewValue), value(r.Comment), r.CreatedAt})
 	f.must(err)
 	return ed25519.Verify(f.key, append([]byte(provenanceFixtureDomain), payload...), r.Signature)
 }
@@ -834,9 +995,9 @@ func shiftProvenanceFixtureTime(t *testing.T, value string) string {
 
 func (f *provenanceFixture) expectNull(r provenanceFixtureRow) {
 	f.t.Helper()
-	if r.RepositoryID.Valid || r.ProjectID.Valid || r.Version.Valid || r.Signature != nil {
-		f.t.Fatalf("event %q: expected all four provenance fields NULL, got repository=%v project=%v version=%v signature=%d bytes",
-			r.Actor, r.RepositoryID, r.ProjectID, r.Version, len(r.Signature))
+	if r.RepositoryID.Valid || r.ProjectID.Valid || r.Version.Valid || r.Signature != nil || r.ProvenanceIssueID.Valid {
+		f.t.Fatalf("event %q: expected all five provenance fields NULL, got repository=%v project=%v version=%v issue=%v signature=%d bytes",
+			r.Actor, r.RepositoryID, r.ProjectID, r.Version, r.ProvenanceIssueID, len(r.Signature))
 	}
 }
 
@@ -977,7 +1138,7 @@ func (f *provenanceFixture) scan(scan func(...any) error) provenanceFixtureRow {
 	f.t.Helper()
 	var r provenanceFixtureRow
 	f.must(scan(&r.ID, &r.IssueID, &r.EventType, &r.Actor, &r.OldValue, &r.NewValue, &r.Comment, &r.CreatedAt,
-		&r.RepositoryID, &r.ProjectID, &r.Version, &r.Signature))
+		&r.RepositoryID, &r.ProjectID, &r.Version, &r.Signature, &r.ProvenanceIssueID))
 	return r
 }
 

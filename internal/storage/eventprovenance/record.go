@@ -95,12 +95,15 @@ func recordAttributed(ctx context.Context, tx *sql.Tx, evt Event) (bool, error) 
 		return false, nil
 	}
 	signature := ed25519.Sign(ed25519.NewKeyFromSeed(seed), payload)
+	// provenance_issue_id preserves the exact issue ID signed above. Native
+	// issue_id may later be cascaded by a rename, even before the insertion is
+	// first published; provenance_issue_id never changes.
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO events (id, issue_id, event_type, actor, old_value, new_value, comment, created_at,
-		                    repository_id, project_id, provenance_version, provenance_signature)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		                    repository_id, project_id, provenance_version, provenance_signature, provenance_issue_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, eventID, evt.IssueID, evt.Type, evt.Actor, evt.OldValue, evt.NewValue, evt.Comment, createdAt,
-		repositoryID, mapping.projectID, version, signature)
+		repositoryID, mapping.projectID, version, signature, evt.IssueID)
 	return true, err
 }
 

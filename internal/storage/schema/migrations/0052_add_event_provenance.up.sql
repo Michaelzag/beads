@@ -45,3 +45,15 @@ SET @sql = IF(@needs_add = 1,
     'ALTER TABLE events ADD COLUMN provenance_signature VARBINARY(64) NULL',
     'SELECT 1');
 PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+
+SET @needs_add = (
+    SELECT IF(COUNT(*) = 0, 1, 0)
+    FROM INFORMATION_SCHEMA.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'events'
+      AND COLUMN_NAME = 'provenance_issue_id'
+);
+SET @sql = IF(@needs_add = 1,
+    'ALTER TABLE events ADD COLUMN provenance_issue_id VARCHAR(255) NULL',
+    'SELECT 1');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
