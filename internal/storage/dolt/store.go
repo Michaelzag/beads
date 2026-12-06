@@ -796,6 +796,10 @@ func (s *DoltStore) queryContext(ctx context.Context, query string, args ...any)
 			rows = nil
 		}
 		var queryErr error
+		if scope, ok := ctx.Value(publicationScopeKey{}).(publicationScope); ok && scope.store == s {
+			rows, queryErr = scope.conn.QueryContext(ctx, query, args...)
+			return queryErr
+		}
 		rows, queryErr = s.db.QueryContext(ctx, query, args...)
 		return queryErr
 	})
@@ -2084,34 +2088,22 @@ func (s *DoltStore) doltCLIPush(ctx context.Context, remote string, force bool, 
 	return nil
 }
 
-// doltCLIPull prefetches outside the fence, then runs the original CLI pull
-// while its parent holds the publication lock.
+// doltCLIPull runs the original CLI pull while its parent holds the publication lock.
 func (s *DoltStore) doltCLIPull(ctx context.Context, remote string, creds *remoteCredentials) error {
-	isS3 := s.isS3Remote(ctx, remote)
-	fetchCtx, cancel := context.WithTimeout(ctx, cliExecTimeout)
+	ctx, cancel := context.WithTimeout(ctx, cliExecTimeout)
 	defer cancel()
-	fetch := exec.CommandContext(fetchCtx, "dolt", "fetch", remote, s.branch) // #nosec G204 -- fixed command
-	fetch.Dir = s.CLIDir()
-	creds.applyToCmd(fetch)
-	if isS3 {
-		applyS3ChecksumEnvToCmd(fetch)
+	cmd := exec.CommandContext(ctx, "dolt", "pull", remote, s.branch) // #nosec G204 -- fixed command
+	cmd.Dir = s.CLIDir()
+	creds.applyToCmd(cmd)
+	if s.isS3Remote(ctx, remote) {
+		applyS3ChecksumEnvToCmd(cmd)
 	}
-	// Prefetch is advisory: the actual pull must report its original error.
-	_, _ = fetch.CombinedOutput()
-	return s.withPullPublication(ctx, func(ctx context.Context) error {
-		cmd := exec.CommandContext(ctx, "dolt", "pull", remote, s.branch) // #nosec G204 -- fixed command
-		cmd.Dir = s.CLIDir()
-		creds.applyToCmd(cmd)
-		if isS3 {
-			applyS3ChecksumEnvToCmd(cmd)
-		}
-		bindPullChild(cmd)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("dolt pull failed: %s: %w", strings.TrimSpace(string(out)), err)
-		}
-		return nil
-	})
+	bindPullChild(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("dolt pull failed: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
 }
 
 // Push pushes commits to the remote.
@@ -2211,7 +2203,7 @@ func (s *DoltStore) pushToRemote(ctx context.Context, remote string, force bool)
 
 // Pull pulls changes from the remote.
 // Passes branch explicitly to avoid "did not specify a branch" errors.
-// CLI and SQL routes prefetch without the fence, then execute the original pull.
+// CLI and SQL routes hold the publication fence across the entire pull.
 //
 // If the pull results in merge conflicts on the metadata table only (e.g., from
 // stale dolt_auto_push_* rows on multi-machine setups), the conflicts are
@@ -2240,24 +2232,20 @@ func (s *DoltStore) pullFromRemote(ctx context.Context, remote string) (retErr e
 	)
 	defer func() { endSpan(span, retErr) }()
 
-	creds := s.credentialsForRemote(remote)
-	if s.isGitProtocolRemote(ctx, remote) || s.shouldUseCLIForCredentials(ctx, remote, creds) || s.shouldUseCLIForCloudAuth(remote) {
-		return s.doltCLIPull(ctx, remote, creds)
-	}
-	if s.remoteUser != "" && remote == s.remote {
-		return withRemoteOperationEnv(creds, s.isS3Remote(ctx, remote), func() error {
-			_ = s.execWithLongTimeout(ctx, "CALL DOLT_FETCH('--user', ?, ?, ?)", s.remoteUser, remote, s.branch)
-			return s.withPullPublication(ctx, func(ctx context.Context) error {
+	return s.withPullPublication(ctx, func(ctx context.Context) error {
+		creds := s.credentialsForRemote(remote)
+		if s.isGitProtocolRemote(ctx, remote) || s.shouldUseCLIForCredentials(ctx, remote, creds) || s.shouldUseCLIForCloudAuth(remote) {
+			return s.doltCLIPull(ctx, remote, creds)
+		}
+		if s.remoteUser != "" && remote == s.remote {
+			return withRemoteOperationEnv(creds, s.isS3Remote(ctx, remote), func() error {
 				if err := s.pullWithAutoResolve(ctx, "CALL DOLT_PULL('--user', ?, ?, ?)", s.remoteUser, remote, s.branch); err != nil {
 					return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
 				}
 				return nil
 			})
-		})
-	}
-	return withRemoteOperationEnv(nil, s.isS3Remote(ctx, remote), func() error {
-		_ = s.execWithLongTimeout(ctx, "CALL DOLT_FETCH(?, ?)", remote, s.branch)
-		return s.withPullPublication(ctx, func(ctx context.Context) error {
+		}
+		return withRemoteOperationEnv(nil, s.isS3Remote(ctx, remote), func() error {
 			if err := s.pullWithAutoResolve(ctx, "CALL DOLT_PULL(?, ?)", remote, s.branch); err != nil {
 				return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
 			}
@@ -2293,8 +2281,6 @@ func (s *DoltStore) withPullPublication(ctx context.Context, pull func(context.C
 }
 
 func (s *DoltStore) runPullPublication(ctx context.Context, db *sql.DB, pull func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(ctx, cliExecTimeout)
-	defer cancel()
 	ctx, unlock, err := s.lockPublicationOnDB(ctx, db)
 	if err != nil {
 		return err

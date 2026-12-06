@@ -53,23 +53,17 @@ func (s *DoltStore) pushRefToPeer(ctx context.Context, peer string, refspec stri
 
 // PullFrom pulls changes from a specific peer remote.
 // If credentials are stored for this peer, they are used automatically.
-// Prefetch outside the publication fence, then execute the original pull.
+// The whole pull, including credentials and conflict inspection, is fenced.
 // Returns any merge conflicts if present.
 func (s *DoltStore) PullFrom(ctx context.Context, peer string) ([]storage.Conflict, error) {
 	var conflicts []storage.Conflict
-	gitProtocol := s.isPeerGitProtocolRemote(ctx, peer)
-	err := s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
-		// Preserve the original pull error and conflict reporting, not a
-		// prefetch error. The peer SQL route follows the upstream branch.
-		cli := gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds)
-		pull := func(ctx context.Context) error {
-			var pullErr error
-			if cli {
-				pullErr = s.doltCLIPullFromPeer(ctx, peer, creds)
-			} else {
-				pullErr = s.pullPeerSQL(ctx, peer)
-			}
-			if pullErr != nil {
+	err := s.withPullPublication(ctx, func(ctx context.Context) error {
+		gitProtocol := s.isPeerGitProtocolRemote(ctx, peer)
+		return s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
+			inspect := func(pullErr error) error {
+				if pullErr == nil {
+					return nil
+				}
 				conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
 				if c, err := versioncontrolops.GetConflicts(ctx, conn); err == nil && len(c) > 0 {
 					conflicts = c
@@ -77,17 +71,12 @@ func (s *DoltStore) PullFrom(ctx context.Context, peer string) ([]storage.Confli
 				}
 				return fmt.Errorf("failed to pull from peer %s: %w", peer, pullErr)
 			}
-			return nil
-		}
-		if cli {
-			fetchCtx, cancel := context.WithTimeout(ctx, cliExecTimeout)
-			defer cancel()
-			_ = s.doltCLIFetchFromPeer(fetchCtx, peer, creds)
-			return s.withPullPublication(ctx, pull)
-		}
-		return withEnvCredentials(creds, func() error {
-			_ = s.execWithLongTimeout(ctx, "CALL DOLT_FETCH(?)", peer)
-			return s.withPullPublication(ctx, pull)
+			if gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
+				return inspect(s.doltCLIPullFromPeer(ctx, peer, creds))
+			}
+			return withEnvCredentials(creds, func() error {
+				return inspect(s.pullPeerSQL(ctx, peer))
+			})
 		})
 	})
 	return conflicts, err
@@ -132,6 +121,9 @@ func (s *DoltStore) Fetch(ctx context.Context, peer string) error {
 
 // ListRemotes returns configured remote names and URLs.
 func (s *DoltStore) ListRemotes(ctx context.Context) ([]storage.RemoteInfo, error) {
+	if scope, ok := ctx.Value(publicationScopeKey{}).(publicationScope); ok && scope.store == s {
+		return versioncontrolops.ListRemotes(ctx, scope.conn)
+	}
 	return versioncontrolops.ListRemotes(ctx, s.db)
 }
 
