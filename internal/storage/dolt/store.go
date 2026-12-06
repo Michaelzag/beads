@@ -2099,6 +2099,13 @@ func (s *DoltStore) doltCLIPull(ctx context.Context, remote string, creds *remot
 		applyS3ChecksumEnvToCmd(cmd)
 	}
 	bindPullChild(cmd)
+	// Routing (including the S3 lookup above) uses the original ordinary
+	// pool before we reserve its connection for the CLI child.
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("dolt pull failed: %s: %w", strings.TrimSpace(string(out)), err)
@@ -2232,25 +2239,28 @@ func (s *DoltStore) pullFromRemote(ctx context.Context, remote string) (retErr e
 	)
 	defer func() { endSpan(span, retErr) }()
 
-	return s.withPullPublication(ctx, func(ctx context.Context) error {
-		creds := s.credentialsForRemote(remote)
-		if s.isGitProtocolRemote(ctx, remote) || s.shouldUseCLIForCredentials(ctx, remote, creds) || s.shouldUseCLIForCloudAuth(remote) {
-			return s.doltCLIPull(ctx, remote, creds)
+	if err := s.commitBeforePull(ctx); err != nil {
+		return err
+	}
+	creds := s.credentialsForRemote(remote)
+	if s.isGitProtocolRemote(ctx, remote) || s.shouldUseCLIForCredentials(ctx, remote, creds) || s.shouldUseCLIForCloudAuth(remote) {
+		return s.doltCLIPull(ctx, remote, creds)
+	}
+	pull := func(ctx context.Context, query string, args ...any) error {
+		if err := s.withPullPublication(ctx, func(ctx context.Context) error {
+			return s.pullWithAutoResolve(ctx, query, args...)
+		}); err != nil {
+			return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
 		}
-		if s.remoteUser != "" && remote == s.remote {
-			return withRemoteOperationEnv(creds, s.isS3Remote(ctx, remote), func() error {
-				if err := s.pullWithAutoResolve(ctx, "CALL DOLT_PULL('--user', ?, ?, ?)", s.remoteUser, remote, s.branch); err != nil {
-					return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
-				}
-				return nil
-			})
-		}
-		return withRemoteOperationEnv(nil, s.isS3Remote(ctx, remote), func() error {
-			if err := s.pullWithAutoResolve(ctx, "CALL DOLT_PULL(?, ?)", remote, s.branch); err != nil {
-				return fmt.Errorf("failed to pull from %s/%s: %w", remote, s.branch, err)
-			}
-			return nil
+		return nil
+	}
+	if s.remoteUser != "" && remote == s.remote {
+		return withRemoteOperationEnv(creds, s.isS3Remote(ctx, remote), func() error {
+			return pull(ctx, "CALL DOLT_PULL('--user', ?, ?, ?)", s.remoteUser, remote, s.branch)
 		})
+	}
+	return withRemoteOperationEnv(nil, s.isS3Remote(ctx, remote), func() error {
+		return pull(ctx, "CALL DOLT_PULL(?, ?)", remote, s.branch)
 	})
 }
 
@@ -2263,8 +2273,9 @@ func (s *DoltStore) commitBeforePull(ctx context.Context) error {
 	return nil
 }
 
-// withPullPublication pins the long-timeout connection before the pre-pull
-// auto-commit and keeps it through the original pull and conflict resolution.
+// withPullPublication pins a separate long-timeout pool for SQL pull and its
+// original transaction's conflict resolution. Routing and pre-commit happen
+// before entering this phase on the ordinary pool.
 func (s *DoltStore) withPullPublication(ctx context.Context, pull func(context.Context) error) error {
 	cfg, err := mysql.ParseDSN(s.connStr)
 	if err != nil {
@@ -2286,9 +2297,6 @@ func (s *DoltStore) runPullPublication(ctx context.Context, db *sql.DB, pull fun
 		return err
 	}
 	defer unlock()
-	if err := s.commitBeforePull(ctx); err != nil {
-		return err
-	}
 	return pull(ctx)
 }
 

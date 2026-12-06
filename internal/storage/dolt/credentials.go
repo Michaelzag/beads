@@ -122,17 +122,18 @@ func (s *DoltStore) ensureCredentialKey(ctx context.Context) error {
 	}
 	s.mu.RUnlock()
 
-	// Loading an existing key requires no publication lock. Do not wait for
-	// one while holding the store mutex if a database migration is needed.
+	// Keep the base acquisition order: store mutex before a pool
+	// connection, and only then the publication lock.
 	s.mu.Lock()
-	if s.credentialKey != nil || s.beadsDir == "" || s.loadCredentialKey() {
-		s.mu.Unlock()
+	defer s.mu.Unlock()
+
+	if s.credentialKey != nil {
+		// The key may have been initialized by another caller.
 		return nil
 	}
-	s.mu.Unlock()
-
-	// Key initialization may migrate persisted passwords. Acquire publication
-	// before the store mutex, matching PullFrom's publication -> mu order.
+	if s.beadsDir == "" || s.loadCredentialKey() {
+		return nil
+	}
 	if s.db != nil {
 		var unlock func()
 		var err error
@@ -141,13 +142,6 @@ func (s *DoltStore) ensureCredentialKey(ctx context.Context) error {
 			return err
 		}
 		defer unlock()
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.credentialKey != nil {
-		return nil
 	}
 	return s.initCredentialKey(ctx)
 }
@@ -343,11 +337,7 @@ func (s *DoltStore) GetFederationPeer(ctx context.Context, name string) (*storag
 	var lastSync sql.NullTime
 	var username sql.NullString
 
-	queryRow := s.db.QueryRowContext
-	if scope, ok := ctx.Value(publicationScopeKey{}).(publicationScope); ok && scope.store == s {
-		queryRow = scope.conn.QueryRowContext
-	}
-	err := queryRow(ctx, `
+	err := s.db.QueryRowContext(ctx, `
 		SELECT name, remote_url, username, password_encrypted, sovereignty, last_sync, created_at, updated_at
 		FROM federation_peers WHERE name = ?
 	`, name).Scan(&peer.Name, &peer.RemoteURL, &username, &encryptedPwd, &peer.Sovereignty, &lastSync, &peer.CreatedAt, &peer.UpdatedAt)

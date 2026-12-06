@@ -53,30 +53,57 @@ func (s *DoltStore) pushRefToPeer(ctx context.Context, peer string, refspec stri
 
 // PullFrom pulls changes from a specific peer remote.
 // If credentials are stored for this peer, they are used automatically.
-// The whole pull, including credentials and conflict inspection, is fenced.
+// Routing and credential lookup occur between the pre-commit and pull fences.
 // Returns any merge conflicts if present.
 func (s *DoltStore) PullFrom(ctx context.Context, peer string) ([]storage.Conflict, error) {
+	if err := s.commitBeforePull(ctx); err != nil {
+		return nil, err
+	}
+	gitProtocol := s.isPeerGitProtocolRemote(ctx, peer)
+	p, err := s.GetFederationPeer(ctx, peer)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get peer credentials: %w", err)
+	}
+	var creds *remoteCredentials
+	if p.Username != "" || p.Password != "" {
+		creds = &remoteCredentials{username: p.Username, password: p.Password}
+	}
+
 	var conflicts []storage.Conflict
-	err := s.withPullPublication(ctx, func(ctx context.Context) error {
-		gitProtocol := s.isPeerGitProtocolRemote(ctx, peer)
-		return s.withPeerCredentials(ctx, peer, func(creds *remoteCredentials) error {
-			inspect := func(pullErr error) error {
-				if pullErr == nil {
-					return nil
-				}
-				conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
-				if c, err := versioncontrolops.GetConflicts(ctx, conn); err == nil && len(c) > 0 {
-					conflicts = c
-					return nil
-				}
+	finish := func(ctx context.Context, pullErr error) error {
+		conn := ctx.Value(publicationScopeKey{}).(publicationScope).conn
+		if pullErr != nil {
+			c, err := versioncontrolops.GetConflicts(ctx, conn)
+			if err != nil || len(c) == 0 {
 				return fmt.Errorf("failed to pull from peer %s: %w", peer, pullErr)
 			}
-			if gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
-				return inspect(s.doltCLIPullFromPeer(ctx, peer, creds))
-			}
-			return withEnvCredentials(creds, func() error {
-				return inspect(s.pullPeerSQL(ctx, peer))
-			})
+			conflicts = c
+		}
+		_ = s.updatePeerLastSync(ctx, peer) // Best effort, as in withPeerCredentials.
+		return nil
+	}
+	if gitProtocol || s.shouldUseCLIForPeerCredentials(ctx, peer, creds) {
+		err := s.runPullPublication(ctx, s.db, func(ctx context.Context) error {
+			return finish(ctx, s.doltCLIPullFromPeer(ctx, peer, creds))
+		})
+		return conflicts, err
+	}
+
+	err = withEnvCredentials(creds, func() error {
+		// Reserve the ordinary session BEFORE acquiring the named lock on
+		// the separate long-timeout session. Otherwise a waiting writer
+		// can exhaust the ordinary pool while we need it for conflict
+		// inspection and last_sync (both ordinary-timeout in base).
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		ordinary := context.WithValue(ctx, publicationScopeKey{}, publicationScope{s, conn})
+		return s.withPullPublication(ctx, func(ctx context.Context) error {
+			// The long session holds the fence through both transactions;
+			// the reserved ordinary session must not re-acquire it.
+			return finish(ordinary, s.pullPeerSQL(ctx, peer))
 		})
 	})
 	return conflicts, err
@@ -121,9 +148,6 @@ func (s *DoltStore) Fetch(ctx context.Context, peer string) error {
 
 // ListRemotes returns configured remote names and URLs.
 func (s *DoltStore) ListRemotes(ctx context.Context) ([]storage.RemoteInfo, error) {
-	if scope, ok := ctx.Value(publicationScopeKey{}).(publicationScope); ok && scope.store == s {
-		return versioncontrolops.ListRemotes(ctx, scope.conn)
-	}
 	return versioncontrolops.ListRemotes(ctx, s.db)
 }
 

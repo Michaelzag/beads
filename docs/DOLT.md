@@ -540,10 +540,12 @@ publication. The wait is bounded (up to 30 seconds for ordinary managed
 writes); timeout fails the write before it begins. This is a cooperative
 fence: direct administrator SQL (including `bd sql`) and other writers that
 do not take the lock are not protected. Push and fetch transfer committed
-history without taking the fence. Pull holds the fence across its whole
-duration, from the pre-pull auto-commit through remote transfer and conflict
-resolution. During a long pull, other writers wait and fail closed after
-their 30-second lock wait (5 seconds for seat admission). CLI pulls use a
+history without taking the fence. Pull takes the fence in two phases: first
+for the ordinary-pool pre-pull auto-commit, then for remote transfer and
+conflict resolution. Routing and credential lookup happen between phases
+with their ordinary connection timeouts; another writer may run between the
+phases. During a long pull, other writers wait and fail closed after their
+30-second lock wait (5 seconds for seat admission). CLI pulls use a
 context-bound child process, also killed on parent death on Linux. On
 platforms without a parent-death signal, if bd is killed abruptly during a
 CLI pull, the Dolt child can outlive the lock.
