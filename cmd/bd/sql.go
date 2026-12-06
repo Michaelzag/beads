@@ -28,7 +28,7 @@ The query is passed directly to the database. SELECT queries return results as a
 table (or JSON/CSV with --json/--csv). Non-SELECT queries (INSERT, UPDATE, DELETE)
 report the number of rows affected.
 
-WARNING: Direct database access bypasses the storage layer. Use with caution.`,
+WARNING: Direct database access bypasses the storage layer and publication fence. Use with caution.`,
 	Args: cobra.ExactArgs(1),
 	Run: func(cmd *cobra.Command, args []string) {
 		if !usesSQLServer() {

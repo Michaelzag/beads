@@ -38,6 +38,11 @@ func (s *DoltStore) AddDependency(ctx context.Context, dep *types.Dependency, ac
 			kind = issueops.DepTargetWisp
 		}
 	}
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	if err := s.withRetryTx(ctx, func(tx *sql.Tx) error {
 		opts := issueops.AddDependencyOpts{
@@ -60,22 +65,27 @@ func (s *DoltStore) AddDependency(ctx context.Context, dep *types.Dependency, ac
 func (s *DoltStore) RemoveDependency(ctx context.Context, issueID, dependsOnID string, actor string) error {
 	// Wisps live in dolt_ignored tables — skip Dolt versioning entirely.
 	if s.isActiveWisp(ctx, issueID) {
-		tx, err := s.db.BeginTx(ctx, nil)
+		tx, unlock, err := s.beginPublicationTx(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to begin transaction: %w", err)
 		}
-		defer func() { _ = tx.Rollback() }()
+		defer unlock()
 		if err := issueops.RemoveDependencyInTx(ctx, tx, issueID, dependsOnID); err != nil {
 			return err
 		}
 		return wrapTransactionError("commit remove wisp dependency", tx.Commit())
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	ctx, unlock, err := s.lockPublication(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	tx, finish, err := s.beginPublicationTx(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer finish()
 
 	if err := issueops.RemoveDependencyInTx(ctx, tx, issueID, dependsOnID); err != nil {
 		return err

@@ -60,6 +60,18 @@ func TestServerClaimAssignedPreservesFreshInitPrefix(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 
+	var value string
+	require.NoError(t, db.QueryRowContext(ctx,
+		"SELECT value FROM config AS OF 'HEAD' WHERE `key` = 'issue_prefix'").Scan(&value))
+	require.Equal(t, prefix, value, "init must publish its own issue prefix")
+	var dirty int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM dolt_status WHERE table_name='config'").Scan(&dirty))
+	require.Zero(t, dirty, "fresh init must not leave config dirty")
+
+	// Preserve the original issue-write isolation regression with an explicit
+	// unrelated dirty config row instead of relying on init's old dirty state.
+	_, err = db.ExecContext(ctx, "INSERT INTO config (`key`, value) VALUES ('unrelated', 'external')")
+	require.NoError(t, err)
 	assertWorkingPrefix := func() {
 		t.Helper()
 		var staged, working int
@@ -67,13 +79,14 @@ func TestServerClaimAssignedPreservesFreshInitPrefix(t *testing.T) {
 			SELECT COUNT(CASE WHEN staged THEN 1 END), COUNT(CASE WHEN NOT staged THEN 1 END)
 			FROM dolt_status WHERE table_name = 'config'`).Scan(&staged, &working))
 		require.Zero(t, staged, "config must not be staged")
-		require.Equal(t, 1, working, "normal bd init leaves config modified only in WORKING")
-		var value string
+		require.Equal(t, 1, working, "unrelated config must remain modified only in WORKING")
 		require.NoError(t, db.QueryRowContext(ctx, "SELECT value FROM config WHERE `key` = 'issue_prefix'").Scan(&value))
 		require.Equal(t, prefix, value, "WORKING issue_prefix changed")
+		require.NoError(t, db.QueryRowContext(ctx, "SELECT value FROM config WHERE `key` = 'unrelated'").Scan(&value))
+		require.Equal(t, "external", value)
 		require.ErrorIs(t, db.QueryRowContext(ctx,
-			"SELECT value FROM config AS OF 'HEAD' WHERE `key` = 'issue_prefix'").Scan(&value), sql.ErrNoRows,
-			"issue_prefix must not be published to HEAD")
+			"SELECT value FROM config AS OF 'HEAD' WHERE `key` = 'unrelated'").Scan(&value), sql.ErrNoRows,
+			"unrelated config must not be published to HEAD")
 	}
 	assertWorkingPrefix()
 	issue := parseIssueJSON(t, run("create", "Assigned issue", "--assignee", seat, "--json"))

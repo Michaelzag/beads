@@ -976,7 +976,7 @@ Non-interactive mode (--non-interactive or BD_NON_INTERACTIVE=1):
 			// Sanitize dots to underscores so issue IDs (e.g. "GPUPolynomials_jl-1")
 			// remain valid identifiers. Must match DoltDatabase sanitization above.
 			issuePrefix := strings.ReplaceAll(prefix, ".", "_")
-			if err := store.SetConfig(ctx, "issue_prefix", issuePrefix); err != nil {
+			if err := store.PublishConfig(ctx, "issue_prefix", &issuePrefix, "bd: init issue_prefix"); err != nil {
 				_ = store.Close()
 				FatalError("failed to set issue prefix: %v", err)
 			}
@@ -2301,7 +2301,8 @@ func initGlobalDatabaseConfig(ctx context.Context, projectCfg *dolt.Config, quie
 	// Set issue prefix (only if not already configured)
 	existing, _ := globalStore.GetConfig(ctx, "issue_prefix")
 	if existing == "" {
-		if err := globalStore.SetConfig(ctx, "issue_prefix", doltserver.GlobalIssuePrefix); err != nil {
+		prefix := doltserver.GlobalIssuePrefix
+		if err := globalStore.PublishConfig(ctx, "issue_prefix", &prefix, "bd: init global issue_prefix"); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: failed to set global issue prefix: %v\n", err)
 		}
 	}

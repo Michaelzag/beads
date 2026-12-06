@@ -526,6 +526,43 @@ bd --dolt-auto-commit off create "Issue 2"
 bd vc commit -m "Batch: created issues"
 ```
 
+KV and memory mutations (`bd kv set`, `bd kv clear`, `bd remember`, and
+`bd forget`) publish their own config change regardless of the auto-commit
+setting. They refuse pre-existing uncommitted config or unrelated staged
+changes rather than committing them. To publish pending changes intentionally,
+use `bd dolt commit` or `bd vc commit`; both report a clean no-op without
+creating a commit.
+
+Managed SQL-server writers take the same per-database named lock as schema
+migrations and seat publication before mutating or snapshotting the shared
+branch's working set, staged root or HEAD, and hold it through Dolt history
+publication. The wait is bounded (up to 30 seconds for ordinary managed
+writes); timeout fails the write before it begins. This is a cooperative
+fence: direct administrator SQL (including `bd sql`) and other writers that
+do not take the lock are not protected. Push and fetch transfer committed
+history without taking the fence. All pull routes first fence the pre-pull
+auto-commit on the ordinary pool, then perform routing and credential
+lookup unfenced. SQL pulls take the fence on the long-timeout session for
+the transfer, its transaction and any in-transaction conflict resolution.
+Peer conflict inspection then uses the ordinary pool; the best-effort
+last-sync update takes its own fence on its own ordinary session. CLI pulls
+lease one connection from bd's ordinary pool to hold the fence for the
+duration of the context-bound child. Same-process callers wait for a pool
+slot as with other fenced work; no extra server connection is opened for
+the holder. The main CLI route charges the unfenced S3 lookup to its
+existing five-minute budget but excludes both the pool lease wait and the
+lock acquisition wait; the peer route retains only the caller's
+deadline. If the leased session drops during the child, the fence
+lapses for the rest of that child run. Linux also kills the child on parent
+death; on other platforms, abrupt parent death can leave the child running
+after the fence is released. Other writers may run between fenced sections.
+The 30-second GET_LOCK bound (5 seconds for seat admission) does not include
+time waiting to obtain a pool connection.
+Filtered push uses an isolated temporary branch working set. GC, remote
+configuration, branch creation/deletion and clone into a new database do
+not publish the shared branch's staged rows. Embedded commands retain their
+exclusive process file lock.
+
 ## Server Management (Orchestrator)
 
 The orchestrator provides integrated Dolt server management:

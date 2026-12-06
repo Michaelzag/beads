@@ -49,22 +49,19 @@ func validatePeerName(name string) error {
 	return nil
 }
 
-// initCredentialKey loads or generates the credential encryption key.
-// The key file is stored in .beads/ (beadsDir), NOT in .beads/dolt/ (dbPath),
-// to avoid creating ghost directories in shared-server mode (GH bd-cby).
-// Falls back to the old dbPath location for transparent migration.
-func (s *DoltStore) initCredentialKey(ctx context.Context) error {
+// loadCredentialKey loads an existing key without accessing the database.
+// The file is stored in .beads/ rather than in the database directory.
+func (s *DoltStore) loadCredentialKey() bool {
 	if s.beadsDir == "" {
-		return nil // No filesystem path — credential encryption unavailable
+		return false
 	}
-
 	keyPath := filepath.Join(s.beadsDir, credentialKeyFile)
 
 	// Try to load from new location (.beads/)
 	key, err := os.ReadFile(keyPath) //nolint:gosec // G304: keyPath is derived from trusted beadsDir, not user input
 	if err == nil && len(key) == 32 {
 		s.credentialKey = key
-		return nil
+		return true
 	}
 
 	// Migration: try old location (.beads/dolt/) and move to new location
@@ -77,12 +74,21 @@ func (s *DoltStore) initCredentialKey(ctx context.Context) error {
 				_ = os.Remove(oldKeyPath)
 			}
 			s.credentialKey = oldKey
-			return nil
+			return true
 		}
 	}
+	return false
+}
+
+// initCredentialKey loads or generates the credential encryption key.
+func (s *DoltStore) initCredentialKey(ctx context.Context) error {
+	if s.beadsDir == "" || s.loadCredentialKey() {
+		return nil
+	}
+	keyPath := filepath.Join(s.beadsDir, credentialKeyFile)
 
 	// Generate new random 32-byte key (AES-256)
-	key = make([]byte, 32)
+	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		return fmt.Errorf("failed to generate credential encryption key: %w", err)
 	}
@@ -116,11 +122,26 @@ func (s *DoltStore) ensureCredentialKey(ctx context.Context) error {
 	}
 	s.mu.RUnlock()
 
+	// Keep the base acquisition order: store mutex before a pool
+	// connection, and only then the publication lock.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.credentialKey != nil {
+		// The key may have been initialized by another caller.
 		return nil
+	}
+	if s.beadsDir == "" || s.loadCredentialKey() {
+		return nil
+	}
+	if s.db != nil {
+		var unlock func()
+		var err error
+		ctx, unlock, err = s.lockPublication(ctx)
+		if err != nil {
+			return err
+		}
+		defer unlock()
 	}
 	return s.initCredentialKey(ctx)
 }

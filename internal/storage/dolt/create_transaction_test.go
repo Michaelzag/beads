@@ -8,6 +8,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/go-sql-driver/mysql"
 	"github.com/steveyegge/beads/internal/storage"
+	"github.com/steveyegge/beads/internal/storage/schema"
 	"github.com/steveyegge/beads/internal/types"
 	"github.com/stretchr/testify/require"
 )
@@ -22,6 +23,14 @@ func TestRunCreateInTransactionReportsOutcomeWithoutReplay(t *testing.T) {
 			require.NoError(t, err)
 			defer db.Close()
 			store := &DoltStore{db: db}
+			expectLock := func() {
+				mock.ExpectQuery(`SELECT DATABASE\(\)`).WillReturnRows(sqlmock.NewRows([]string{"database"}).AddRow("beads"))
+				mock.ExpectQuery(`SELECT GET_LOCK\(\?, \?\)`).WithArgs(schema.MigrationLockName("beads"), 5).WillReturnRows(sqlmock.NewRows([]string{"locked"}).AddRow(1))
+			}
+			expectUnlock := func() {
+				mock.ExpectQuery(`SELECT RELEASE_LOCK\(\?\)`).WithArgs(schema.MigrationLockName("beads")).WillReturnRows(sqlmock.NewRows([]string{"released"}).AddRow(1))
+			}
+			expectLock()
 			mock.ExpectBegin()
 			switch tc {
 			case "callback failure":
@@ -30,6 +39,8 @@ func TestRunCreateInTransactionReportsOutcomeWithoutReplay(t *testing.T) {
 				mock.ExpectCommit().WillReturnError(lost)
 			case "confirmed rollback":
 				mock.ExpectCommit().WillReturnError(deadlock)
+				expectUnlock()
+				expectLock()
 				mock.ExpectBegin()
 				mock.ExpectCommit()
 				mock.ExpectBegin()
@@ -43,6 +54,7 @@ func TestRunCreateInTransactionReportsOutcomeWithoutReplay(t *testing.T) {
 				mock.ExpectExec(`CALL DOLT_COMMIT`).WillReturnError(deadlock)
 				mock.ExpectRollback()
 			}
+			expectUnlock()
 			calls := 0
 			outcome, err := store.RunCreateInTransaction(t.Context(), func(tx storage.Transaction) (string, error) {
 				calls++
