@@ -96,6 +96,15 @@ const (
 	SeatOperationNotFound        SeatOperationRefusalReason = "not_found"
 )
 
+// SeatHolderLineageHeal says why an acquiring claim gave the issue a fresh
+// holder lineage: the lineage it found was missing or not a canonical UUID.
+type SeatHolderLineageHeal string
+
+const (
+	SeatHolderLineageHealMissing SeatHolderLineageHeal = "missing"
+	SeatHolderLineageHealInvalid SeatHolderLineageHeal = "invalid"
+)
+
 // SeatOperationReceipt is a claim or close disposition bound to the full intent.
 // Even refusals are authoritative only when read from a Dolt commit.
 //
@@ -103,11 +112,16 @@ const (
 // its own transaction. It matches the issue's current lineage only while the
 // assignment the claim acquired is unbroken. Every new acquired receipt has
 // one; an acquired receipt written before lineages existed decodes without it.
+//
+// HolderLineageHeal is set only on an acquired receipt whose claim found the
+// issue's lineage missing or invalid and healed it in the same transaction.
+// The healed lineage is fresh, so no receipt before this one can match it.
 type SeatOperationReceipt struct {
 	SeatOperationIntent
-	Disposition   SeatOperationDisposition   `json:"disposition"`
-	Reason        SeatOperationRefusalReason `json:"reason,omitempty"`
-	HolderLineage string                     `json:"holder_lineage,omitempty"`
+	Disposition       SeatOperationDisposition   `json:"disposition"`
+	Reason            SeatOperationRefusalReason `json:"reason,omitempty"`
+	HolderLineage     string                     `json:"holder_lineage,omitempty"`
+	HolderLineageHeal SeatHolderLineageHeal      `json:"holder_lineage_heal,omitempty"`
 }
 
 type SeatOperationReadStatus string
@@ -245,6 +259,15 @@ func (intent SeatOperationIntent) valid() bool {
 
 func (receipt SeatOperationReceipt) validDisposition() bool {
 	if receipt.HolderLineage != "" && (receipt.Disposition != SeatOperationAcquired || !validHolderLineage(receipt.HolderLineage)) {
+		return false
+	}
+	switch receipt.HolderLineageHeal {
+	case "":
+	case SeatHolderLineageHealMissing, SeatHolderLineageHealInvalid:
+		if receipt.HolderLineage == "" {
+			return false
+		}
+	default:
 		return false
 	}
 	switch receipt.Disposition {

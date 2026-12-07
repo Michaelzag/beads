@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -71,7 +72,10 @@ type SeatOperationApplyResult struct {
 // reconciles against the committed HEAD without writing. Otherwise it requires
 // the exact committed fence for intent.Epoch and a clean publication footprint,
 // then runs the assigned claim or assigned ordinary close for intent.Assignee,
-// rotates the seat fence nonce and inserts the typed receipt, all in tx.
+// rotates the seat fence nonce and inserts the typed receipt, all in tx. An
+// acquiring claim that finds the issue without a valid holder lineage heals it
+// in tx and marks the receipt's HolderLineageHeal; if it cannot, it returns an
+// error wrapping ErrHolderLineageUnhealable, not ErrSeatOperationUnavailable.
 //
 // The caller must hold the SQL migration lock for the selected database, roll
 // back on any error, and publish only PublicationTables. checkGate is consulted
@@ -124,6 +128,15 @@ func ApplySeatOperationInTx(ctx context.Context, tx *sql.Tx, intent SeatOperatio
 		return SeatOperationApplyResult{}, fmt.Errorf("%w: %w", ErrSeatOperationUnavailable, err)
 	}
 
+	// A claim heals a missing or invalid lineage, so classify the lineage
+	// before its own update can replace it.
+	var lineageBefore sql.NullString
+	if intent.Operation == SeatOperationClaim {
+		if lineageBefore, err = readRawHolderLineageInTx(ctx, tx, intent.WorkItemID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return SeatOperationApplyResult{}, fmt.Errorf("%w: read holder lineage of %s: %w", ErrSeatOperationUnavailable, intent.WorkItemID, err)
+		}
+	}
+
 	// The effect runs before the fence write so its own clean-publication
 	// check still observes the unmodified working set.
 	receipt := SeatOperationReceipt{SeatOperationIntent: intent}
@@ -140,8 +153,25 @@ func ApplySeatOperationInTx(ctx context.Context, tx *sql.Tx, intent SeatOperatio
 	if receipt.Disposition == SeatOperationAcquired {
 		// Record the lineage this transaction sees after the claim. It stays
 		// equal to the issue's only while this assignment is unbroken.
-		if receipt.HolderLineage, err = readHolderLineageInTx(ctx, tx, intent.WorkItemID); err != nil {
+		var reminted bool
+		receipt.HolderLineage, receipt.HolderLineageHeal, reminted, err = settleClaimHolderLineage(ctx, tx, intent.WorkItemID, intent.Assignee, lineageBefore)
+		switch {
+		case errors.Is(err, ErrHolderLineageUnhealable):
+			return SeatOperationApplyResult{}, err
+		case err != nil:
 			return SeatOperationApplyResult{}, fmt.Errorf("%w: %w", ErrSeatOperationUnavailable, err)
+		}
+		if reminted {
+			// The lineage show reports changed, so a guarded writer holding
+			// the earlier snapshot must refuse.
+			if err := BumpCloseGuardsInTx(ctx, tx, intent.WorkItemID); err != nil {
+				return SeatOperationApplyResult{}, fmt.Errorf("%w: %w", ErrSeatOperationUnavailable, err)
+			}
+			effected = true
+		}
+		if receipt.HolderLineageHeal != "" {
+			fmt.Fprintf(os.Stderr, "warning: seat claim %s healed the %s holder lineage of issue %s with %s; custody before this claim cannot be proven\n",
+				intent.receiptKey(), receipt.HolderLineageHeal, intent.WorkItemID, receipt.HolderLineage)
 		}
 	}
 

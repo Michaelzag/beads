@@ -174,9 +174,13 @@ items, plus:
 - `comments` (object[]): Comment thread
 - `holder_lineage` (string|null): Opaque UUID that the database replaces
   whenever the assignee changes, including away and back to the same
-  assignee. Other edits keep it. Read in the same row read as `status` and
-  `assignee`. Null for a wisp, or for an issue row that has no lineage yet;
-  a seat claim refuses such a row.
+  assignee. Other edits keep it; so does writing an unassigned value to an
+  issue that is already unassigned. Read in the same row read as `status` and
+  `assignee`. Null for a wisp, or for an issue row that has no lineage yet.
+  An acquiring seat claim that finds no valid lineage heals it: it mints a
+  fresh one in the claim's transaction and its receipt records it with
+  `holder_lineage_heal` (`missing` or `invalid`). No earlier receipt can match
+  a healed lineage.
 
 ### `bd seat-receipt-history --json`
 

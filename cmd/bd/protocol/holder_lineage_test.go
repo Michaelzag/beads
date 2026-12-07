@@ -2,8 +2,10 @@ package protocol
 
 import (
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -98,4 +100,80 @@ func TestProtocol_HolderLineage(t *testing.T) {
 	if lineage := lineageOf(w.showJSON(wisp)); seen[lineage] != "" {
 		t.Fatalf("promoted wisp reused the lineage from %s", seen[lineage])
 	}
+}
+
+// TestProtocol_HolderLineageSupportedPaths drives bd's own write commands
+// only: each assignee change, including away and back, gives a lineage never
+// seen before, and nothing else replaces it. Writing an unassigned value to an
+// unassigned issue is not an assignee change, whether create left it NULL or
+// a release left it empty.
+func TestProtocol_HolderLineageSupportedPaths(t *testing.T) {
+	t.Parallel()
+	if testDoltPort == 3307 {
+		t.Fatalf("refusing to initialize a test database on port %d", testDoltPort)
+	}
+	w := newWorkspace(t, "--server", "--external", "--server-host", "127.0.0.1", "--server-port", strconv.Itoa(testDoltPort))
+	held := w.create("Held work", "--assignee", "alice")
+	free := w.create("Free work")
+	seen := map[string]string{}
+	lineageOf := func(id string) string {
+		t.Helper()
+		issue := w.showJSON(id)
+		lineage, _ := issue["holder_lineage"].(string)
+		if !holderLineagePattern.MatchString(lineage) {
+			t.Fatalf("show --json holder_lineage of %s = %#v; want a lowercase UUID", id, issue["holder_lineage"])
+		}
+		return lineage
+	}
+	rotated := func(id, step string) string {
+		t.Helper()
+		lineage := lineageOf(id)
+		if prior, ok := seen[lineage]; ok {
+			t.Fatalf("%s reused the holder lineage from %s", step, prior)
+		}
+		seen[lineage] = step
+		return lineage
+	}
+	unchanged := func(id string, args ...string) {
+		t.Helper()
+		want := lineageOf(id)
+		w.run(args...)
+		if got := lineageOf(id); got != want {
+			t.Fatalf("bd %v replaced the holder lineage of %s: %s -> %s", args, id, want, got)
+		}
+	}
+	rotated(held, "create held")
+	rotated(free, "create free")
+
+	w.run("assign", held, "bob")
+	rotated(held, "alice->bob")
+	w.run("update", held, "--assignee", "alice")
+	rotated(held, "bob->alice")
+
+	unchanged(held, "update", held, "--assignee", "alice")
+	unchanged(held, "update", held, "--title", "Held work, renamed")
+	unchanged(held, "update", held, "--notes", "progress", "--priority", "1")
+	unchanged(held, "update", held, "--status", "in_progress")
+	unchanged(held, "label", "add", held, "repo:alpha")
+	unchanged(held, "comments", "add", held, "a note")
+	unchanged(held, "close", held, "--reason", "done")
+	unchanged(held, "reopen", held)
+	unchanged(held, "dep", "add", held, free)
+
+	unchanged(free, "update", free, "--assignee", "")
+	unchanged(free, "assign", free, "")
+	holder := "zagcode-attempt-" + strings.Repeat("c", 24)
+	w.run("update", free, "--claim", "--actor", holder)
+	rotated(free, "claim")
+	unchanged(free, "update", free, "--claim", "--actor", holder)
+	w.run("release-claim", free, "--expected-assignee", holder, "--operation-id", "tracker-release:"+strings.Repeat("d", 64))
+	rotated(free, "release")
+	unchanged(free, "update", free, "--assignee", "")
+	unchanged(free, "assign", free, "")
+
+	// An export imported back changes no assignee.
+	jsonl := filepath.Join(t.TempDir(), "issues.jsonl")
+	w.run("export", "-o", jsonl)
+	unchanged(held, "import", jsonl)
+	unchanged(free, "import", jsonl)
 }
