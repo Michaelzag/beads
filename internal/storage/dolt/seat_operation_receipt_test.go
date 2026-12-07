@@ -217,6 +217,20 @@ func TestSeatOperationReceiptRejectsInvalidShape(t *testing.T) {
 			seatOperationTestAcquired(r, seatOperationTestLineage)
 			r.Disposition, r.Reason = issueops.SeatOperationNonAcquired, issueops.SeatOperationAlreadyClaimed
 		}},
+		{"heal on close", func(r *issueops.SeatOperationReceipt) { r.HolderLineageHeal = issueops.SeatHolderLineageHealMissing }},
+		{"heal without lineage", func(r *issueops.SeatOperationReceipt) {
+			seatOperationTestAcquired(r, "")
+			r.HolderLineageHeal = issueops.SeatHolderLineageHealMissing
+		}},
+		{"unknown heal", func(r *issueops.SeatOperationReceipt) {
+			seatOperationTestAcquired(r, seatOperationTestLineage)
+			r.HolderLineageHeal = "repaired"
+		}},
+		{"heal on non-acquired claim", func(r *issueops.SeatOperationReceipt) {
+			seatOperationTestAcquired(r, "")
+			r.Disposition, r.Reason = issueops.SeatOperationNonAcquired, issueops.SeatOperationAlreadyClaimed
+			r.HolderLineageHeal = issueops.SeatHolderLineageHealInvalid
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := valid
