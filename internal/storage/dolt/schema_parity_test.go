@@ -15,13 +15,15 @@ import (
 type columnInfo struct {
 	Name       string
 	ColumnType string // e.g. "varchar(255)", "text", "int"
+	Nullable   bool
 }
 
-// queryColumns returns the column names and types for a table, ordered by ordinal position.
+// queryColumns returns the column names, types and nullability for a table,
+// ordered by ordinal position.
 func queryColumns(t *testing.T, store *DoltStore, table string) []columnInfo {
 	t.Helper()
 	rows, err := store.db.Query(`
-		SELECT column_name, column_type
+		SELECT column_name, column_type, is_nullable
 		FROM information_schema.columns
 		WHERE table_name = ? AND table_schema = DATABASE()
 		ORDER BY ordinal_position`, table)
@@ -33,25 +35,17 @@ func queryColumns(t *testing.T, store *DoltStore, table string) []columnInfo {
 	var cols []columnInfo
 	for rows.Next() {
 		var ci columnInfo
-		if err := rows.Scan(&ci.Name, &ci.ColumnType); err != nil {
+		var nullable string
+		if err := rows.Scan(&ci.Name, &ci.ColumnType, &nullable); err != nil {
 			t.Fatalf("failed to scan column info for %s: %v", table, err)
 		}
+		ci.Nullable = nullable == "YES"
 		cols = append(cols, ci)
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("rows error for %s: %v", table, err)
 	}
 	return cols
-}
-
-// columnNames extracts just the names from a slice of columnInfo, sorted.
-func columnNames(cols []columnInfo) []string {
-	names := make([]string, len(cols))
-	for i, c := range cols {
-		names[i] = c.Name
-	}
-	sort.Strings(names)
-	return names
 }
 
 // issuesOnlyColumns are deliberately absent from wisps. holder_lineage backs
@@ -128,20 +122,18 @@ func TestSchemaParityIssuesVsWisps(t *testing.T) {
 }
 
 // TestSchemaParityAuxiliaryTables verifies that wisp auxiliary tables have the
-// same column names as their issues counterparts. Type/nullability differences
-// are allowed (wisps are more permissive), but column names must match.
+// same column names as their issues counterparts. For labels, dependencies and
+// comments, type/nullability differences are allowed (wisps are more
+// permissive). events vs wisp_events is checked under eventsParity.
 func TestSchemaParityAuxiliaryTables(t *testing.T) {
 	store, cleanup := setupTestStore(t)
 	defer cleanup()
 
-	pairs := []struct {
-		issueTable string
-		wispTable  string
-	}{
-		{"labels", "wisp_labels"},
-		{"dependencies", "wisp_dependencies"},
-		{"events", "wisp_events"},
-		{"comments", "wisp_comments"},
+	pairs := []auxParity{
+		{issueTable: "labels", wispTable: "wisp_labels"},
+		{issueTable: "dependencies", wispTable: "wisp_dependencies"},
+		eventsParity,
+		{issueTable: "comments", wispTable: "wisp_comments"},
 	}
 
 	for _, pair := range pairs {
@@ -156,28 +148,8 @@ func TestSchemaParityAuxiliaryTables(t *testing.T) {
 				t.Fatalf("%s table has no columns — migration 005 not run?", pair.wispTable)
 			}
 
-			issueNames := columnNames(issueCols)
-			wispNames := columnNames(wispCols)
-
-			// Column names must be identical
-			issueSet := make(map[string]bool, len(issueNames))
-			for _, n := range issueNames {
-				issueSet[n] = true
-			}
-			wispSet := make(map[string]bool, len(wispNames))
-			for _, n := range wispNames {
-				wispSet[n] = true
-			}
-
-			for _, n := range issueNames {
-				if !wispSet[n] {
-					t.Errorf("column %q in %s but missing from %s", n, pair.issueTable, pair.wispTable)
-				}
-			}
-			for _, n := range wispNames {
-				if !issueSet[n] {
-					t.Errorf("column %q in %s but missing from %s", n, pair.wispTable, pair.issueTable)
-				}
+			for _, d := range pair.diff(issueCols, wispCols) {
+				t.Error(d)
 			}
 		})
 	}
