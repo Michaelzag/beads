@@ -93,20 +93,25 @@ func (r *issueSQLRepositoryImpl) Update(ctx context.Context, id string, updates 
 		return nil
 	}
 
+	table := pickIssueTable(opts.UseWispsTable)
 	setClauses := make([]string, 0, len(updates))
 	args := make([]any, 0, len(updates)+1)
 	for key, value := range updates {
 		if _, ok := allowedUpdateFields[key]; !ok {
 			return fmt.Errorf("db: Update: field %q is not allowed", key)
 		}
-		setClauses = append(setClauses, fmt.Sprintf("`%s` = ?", key))
-		args = append(args, normalizeUpdateValue(key, value))
+		value = normalizeUpdateValue(key, value)
+		if key == "assignee" {
+			setClauses = append(setClauses, issueops.AssigneeUpdateAssignment(table, value))
+		} else {
+			setClauses = append(setClauses, fmt.Sprintf("`%s` = ?", key))
+		}
+		args = append(args, value)
 	}
 	setClauses = append(setClauses, "updated_at = ?")
 	args = append(args, time.Now().UTC())
 	args = append(args, id)
 
-	table := pickIssueTable(opts.UseWispsTable)
 	//nolint:gosec // G201: table is one of two hardcoded constants
 	q := fmt.Sprintf("UPDATE %s SET %s WHERE id = ?", table, strings.Join(setClauses, ", "))
 	res, err := r.runner.ExecContext(ctx, q, args...)

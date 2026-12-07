@@ -76,12 +76,16 @@ type SeatReceiptHistoryIssue struct {
 
 // SeatReceiptHistoryReceipt is the acquired claim receipt. IntroducingCommit
 // is the earliest commit in the pinned HEAD's log that contains the receipt
-// row; it is nil unless the receipt is at HEAD.
+// row; it is nil unless the receipt is at HEAD. HolderLineageHeal is the
+// receipt's own heal indication, validated as the receipt is; it is absent
+// unless the claim healed the lineage, so the receipt is a new custody
+// baseline and says nothing about custody before it.
 type SeatReceiptHistoryReceipt struct {
 	ID                string                   `json:"id"`
 	Disposition       SeatOperationDisposition `json:"disposition"`
 	AssigneeSlug      string                   `json:"assignee_slug"`
 	HolderLineage     string                   `json:"holder_lineage"`
+	HolderLineageHeal SeatHolderLineageHeal    `json:"holder_lineage_heal,omitempty"`
 	FoundIn           SeatReceiptLocation      `json:"found_in"`
 	FoundOnBranch     string                   `json:"found_on_branch,omitempty"`
 	IntroducingCommit *string                  `json:"introducing_commit"`
@@ -158,7 +162,8 @@ func ReadSeatReceiptHistoryInTx(ctx context.Context, tx *sql.Tx, namespace, work
 	if err != nil {
 		return SeatReceiptHistory{}, err
 	}
-	history.Receipt.Disposition, history.Receipt.AssigneeSlug, history.Receipt.HolderLineage = receipt.Disposition, receipt.Assignee, receipt.HolderLineage
+	history.Receipt.Disposition, history.Receipt.AssigneeSlug = receipt.Disposition, receipt.Assignee
+	history.Receipt.HolderLineage, history.Receipt.HolderLineageHeal = receipt.HolderLineage, receipt.HolderLineageHeal
 
 	issue, err := readSeatReceiptIssueAtHeadInTx(ctx, tx, head, workItemID)
 	if err != nil {

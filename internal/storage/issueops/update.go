@@ -267,7 +267,11 @@ func updateIssueInTx(ctx context.Context, tx *sql.Tx, id string, updates map[str
 		if key == "wisp" {
 			columnName = "ephemeral"
 		}
-		setClauses = append(setClauses, fmt.Sprintf("`%s` = ?", columnName))
+		if key == "assignee" {
+			setClauses = append(setClauses, AssigneeUpdateAssignment(issueTable, value))
+		} else {
+			setClauses = append(setClauses, fmt.Sprintf("`%s` = ?", columnName))
+		}
 
 		// Handle JSON serialization for array fields stored as TEXT.
 		if key == "waiters" {
