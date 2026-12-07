@@ -174,9 +174,13 @@ items, plus:
 - `comments` (object[]): Comment thread
 - `holder_lineage` (string|null): Opaque UUID that the database replaces
   whenever the assignee changes, including away and back to the same
-  assignee. Other edits keep it. Read in the same row read as `status` and
-  `assignee`. Null for a wisp, or for an issue row that has no lineage yet;
-  a seat claim refuses such a row.
+  assignee. Other edits keep it; so does writing an unassigned value to an
+  issue that is already unassigned. Read in the same row read as `status` and
+  `assignee`. Null for a wisp, or for an issue row that has no lineage yet.
+  An acquiring seat claim that finds no valid lineage heals it: it mints a
+  fresh one in the claim's transaction and its receipt records it with
+  `holder_lineage_heal` (`missing` or `invalid`). No earlier receipt can match
+  a healed lineage.
 
 ### `bd seat-receipt-history --json`
 
@@ -223,6 +227,12 @@ different assignee or holder lineage in the introducing commit or any commit
 in the range from receipt to HEAD. The range includes merged side-branch
 commits not reachable from the receipt commit itself. Any difference between
 the working issue row and HEAD also sets it to true.
+
+`receipt.holder_lineage_heal` is present, as `missing` or `invalid`, only when
+the acquiring claim healed the issue's holder lineage (see `bd show --json`).
+Such a receipt is a new custody baseline: its lineage is fresh, so no receipt
+taken before the heal can match the issue, and nothing about custody before the
+heal can be proven from it.
 
 If the receipt is absent at HEAD but found in the working set or at another
 local branch's tip, `found_in` is `working_set` or `branch` (the latter also

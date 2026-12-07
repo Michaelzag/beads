@@ -3,6 +3,7 @@ package dolt
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"regexp"
 	"strings"
 	"testing"
@@ -315,7 +316,8 @@ func TestSeatClaimReceiptRecordsHolderLineage(t *testing.T) {
 	}}, nonAcquired)
 
 	// A row without a lineage cannot back a receipt. Claiming the in-progress
-	// item writes nothing that would give it one, so the claim is unavailable.
+	// item heals it: the claim mints a fresh lineage in its own transaction,
+	// records it with the reason, and no earlier receipt can match it.
 	_, err = store.db.ExecContext(ctx, "INSERT INTO issues (id, title, description, design, acceptance_criteria, notes)"+
 		" VALUES (?, '', '', '', '', '') ON DUPLICATE KEY UPDATE holder_lineage = NULL", intent.WorkItemID)
 	require.NoError(t, err)
@@ -324,10 +326,53 @@ func TestSeatClaimReceiptRecordsHolderLineage(t *testing.T) {
 	cleared := seatFenceTestHead(t, ctx, store)
 	unlinked := intent
 	unlinked.RequestID, unlinked.BodySHA256 = "request-4", strings.Repeat("d", 64)
-	_, err = store.ApplySeatAdmission(ctx, unlinked, issueops.SeatCloseConditions{}, nil)
-	require.ErrorIs(t, err, issueops.ErrSeatOperationUnavailable)
-	require.Equal(t, cleared, seatFenceTestHead(t, ctx, store))
+	healed, err := store.ApplySeatAdmission(ctx, unlinked, issueops.SeatCloseConditions{}, nil)
+	require.NoError(t, err)
+	require.NotNil(t, healed.Receipt)
+	require.Equal(t, issueops.SeatOperationAcquired, healed.Receipt.Disposition)
+	require.Equal(t, issueops.SeatHolderLineageHealMissing, healed.Receipt.HolderLineageHeal)
+	healHead := seatFenceTestHead(t, ctx, store)
+	require.NotEqual(t, cleared, healHead)
+	require.Equal(t, holderLineageTestRead(t, ctx, store.db, healHead, intent.WorkItemID), healed.Receipt.HolderLineage)
+	require.Equal(t, healed.Receipt.HolderLineage, shown())
+	for _, earlier := range []string{created, back} {
+		require.NotEqual(t, earlier, healed.Receipt.HolderLineage)
+	}
+	issue, err = store.GetIssue(ctx, intent.WorkItemID)
+	require.NoError(t, err)
+	require.Equal(t, types.StatusInProgress, issue.Status)
+	require.Equal(t, intent.Assignee, issue.Assignee)
 	read, err = store.ReadSeatAdmission(ctx, unlinked)
 	require.NoError(t, err)
-	require.Equal(t, issueops.SeatOperationReadResult{Status: issueops.SeatOperationUnknown}, read)
+	require.Equal(t, healed, read)
+	replay, err = store.ApplySeatAdmission(ctx, unlinked, issueops.SeatCloseConditions{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, healed, replay)
+	require.Equal(t, healHead, seatFenceTestHead(t, ctx, store))
+
+	// The heal sets a new custody baseline only. Receipt history shows the
+	// healed receipt as continuous with the issue and marks it healed; every
+	// receipt taken before the heal is judged changed against the healed issue.
+	continuous := func(h issueops.SeatReceiptHistory) bool {
+		return h.ReceiptCommitIsAncestor && h.IssueChangedSinceReceipt != nil && !*h.IssueChangedSinceReceipt &&
+			h.Receipt.HolderLineage == h.Issue.HolderLineage && h.Receipt.AssigneeSlug == h.Issue.Assignee
+	}
+	baseline, err := store.ReadSeatReceiptHistory(ctx, intent.WorkItemID, seatReceiptHistoryTestID(t, unlinked))
+	require.NoError(t, err)
+	require.Equal(t, issueops.SeatHolderLineageHealMissing, baseline.Receipt.HolderLineageHeal)
+	require.Equal(t, healed.Receipt.HolderLineage, baseline.Issue.HolderLineage)
+	require.True(t, continuous(baseline), "healed receipt history = %+v", baseline)
+	wire, err := json.Marshal(baseline.Receipt)
+	require.NoError(t, err)
+	require.Contains(t, string(wire), `"holder_lineage_heal":"missing"`)
+	for _, before := range []issueops.SeatOperationIntent{intent, fresh} {
+		history, err := store.ReadSeatReceiptHistory(ctx, intent.WorkItemID, seatReceiptHistoryTestID(t, before))
+		require.NoError(t, err)
+		require.Empty(t, history.Receipt.HolderLineageHeal)
+		require.NotEqual(t, history.Receipt.HolderLineage, history.Issue.HolderLineage)
+		require.False(t, continuous(history), "receipt %s from before the heal judged continuous: %+v", before.RequestID, history)
+		wire, err := json.Marshal(history.Receipt)
+		require.NoError(t, err)
+		require.NotContains(t, string(wire), "holder_lineage_heal")
+	}
 }
