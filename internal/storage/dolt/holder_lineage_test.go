@@ -3,6 +3,7 @@ package dolt
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"regexp"
 	"strings"
 	"testing"
@@ -348,4 +349,30 @@ func TestSeatClaimReceiptRecordsHolderLineage(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, healed, replay)
 	require.Equal(t, healHead, seatFenceTestHead(t, ctx, store))
+
+	// The heal sets a new custody baseline only. Receipt history shows the
+	// healed receipt as continuous with the issue and marks it healed; every
+	// receipt taken before the heal is judged changed against the healed issue.
+	continuous := func(h issueops.SeatReceiptHistory) bool {
+		return h.ReceiptCommitIsAncestor && h.IssueChangedSinceReceipt != nil && !*h.IssueChangedSinceReceipt &&
+			h.Receipt.HolderLineage == h.Issue.HolderLineage && h.Receipt.AssigneeSlug == h.Issue.Assignee
+	}
+	baseline, err := store.ReadSeatReceiptHistory(ctx, intent.WorkItemID, seatReceiptHistoryTestID(t, unlinked))
+	require.NoError(t, err)
+	require.Equal(t, issueops.SeatHolderLineageHealMissing, baseline.Receipt.HolderLineageHeal)
+	require.Equal(t, healed.Receipt.HolderLineage, baseline.Issue.HolderLineage)
+	require.True(t, continuous(baseline), "healed receipt history = %+v", baseline)
+	wire, err := json.Marshal(baseline.Receipt)
+	require.NoError(t, err)
+	require.Contains(t, string(wire), `"holder_lineage_heal":"missing"`)
+	for _, before := range []issueops.SeatOperationIntent{intent, fresh} {
+		history, err := store.ReadSeatReceiptHistory(ctx, intent.WorkItemID, seatReceiptHistoryTestID(t, before))
+		require.NoError(t, err)
+		require.Empty(t, history.Receipt.HolderLineageHeal)
+		require.NotEqual(t, history.Receipt.HolderLineage, history.Issue.HolderLineage)
+		require.False(t, continuous(history), "receipt %s from before the heal judged continuous: %+v", before.RequestID, history)
+		wire, err := json.Marshal(history.Receipt)
+		require.NoError(t, err)
+		require.NotContains(t, string(wire), "holder_lineage_heal")
+	}
 }

@@ -228,6 +228,12 @@ in the range from receipt to HEAD. The range includes merged side-branch
 commits not reachable from the receipt commit itself. Any difference between
 the working issue row and HEAD also sets it to true.
 
+`receipt.holder_lineage_heal` is present, as `missing` or `invalid`, only when
+the acquiring claim healed the issue's holder lineage (see `bd show --json`).
+Such a receipt is a new custody baseline: its lineage is fresh, so no receipt
+taken before the heal can match the issue, and nothing about custody before the
+heal can be proven from it.
+
 If the receipt is absent at HEAD but found in the working set or at another
 local branch's tip, `found_in` is `working_set` or `branch` (the latter also
 sets `found_on_branch`). `introducing_commit` and `issue_changed_since_receipt`
