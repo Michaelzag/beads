@@ -73,6 +73,18 @@ func TestPublicationParticipation(t *testing.T) {
 		"internal/storage/embeddeddolt/store.go:initSchema":                      "",
 		"internal/storage/schema/schema.go:unstageIgnoredTables":                 "",
 		"internal/storage/schema/lock.go:MigrateUpWithLock":                      "AcquireMigrationLock",
+		// The event ledger mutates only its own bd-event-ledger branch, on a
+		// session switched to that branch, fenced by the per-database ledger
+		// indexer lock (eventledger.LockName); it never stages or commits main.
+		"internal/storage/eventledger/ledger.go:Init":               "s.lock",
+		"internal/storage/eventledger/catchup.go:run":               "s.lock",
+		"internal/storage/eventledger/ledger.go:commit":             "", // ledger-branch helper; callers hold the ledger lock
+		"internal/storage/eventledger/apply.go:applyBatch":          "", // only reached from run under the ledger lock
+		"internal/storage/eventledger/apply.go:tryBatch":            "", // only reached from applyBatch
+		"internal/storage/eventledger/capture.go:capture":           "", // only reached from run under the ledger lock
+		"internal/storage/eventledger/capture.go:commitObservation": "", // only reached from capture
+		"internal/storage/eventledger/capture.go:planSteps":         "", // only reached from capture
+		"internal/storage/eventledger/capture.go:persistPlan":       "", // only reached from planSteps
 	}
 	// Method dispatch through storage interfaces is covered by the runtime
 	// concurrency matrix rather than this syntactic caller check.
@@ -228,4 +240,17 @@ func TestPublicationParticipation(t *testing.T) {
 	before("cmd/bd/doctor/fix/validation.go", "OrphanedDependencies", "schema.AcquirePublicationLock", "conn.BeginTx")
 	before("cmd/bd/doctor/fix/validation.go", "ChildParentDependencies", "schema.AcquirePublicationLock", "conn.BeginTx")
 	before("internal/doltserver/doltserver.go", "flushDatabase", "schema.AcquirePublicationLock", "SELECT COUNT")
+	// The ledger takes its indexer lock before creating or resetting its
+	// branch, and validates the committed ledger under that lock before it
+	// discards any working set.
+	const ledger = "internal/storage/eventledger/"
+	before(ledger+"ledger.go", "Init", "s.lock", "DOLT_BRANCH")
+	before(ledger+"catchup.go", "run", "s.lock", "DOLT_RESET")
+	body := files[ledger+"catchup.go:run"]
+	locked := strings.Index(body, "s.lock(")
+	if locked < 0 {
+		t.Errorf("%scatchup.go:run must take the ledger lock", ledger)
+	} else if validate, reset := strings.Index(body[locked:], "readStatus("), strings.Index(body[locked:], "DOLT_RESET"); validate < 0 || reset < 0 || validate > reset {
+		t.Errorf("%scatchup.go:run must validate the committed ledger under its lock before DOLT_RESET", ledger)
+	}
 }

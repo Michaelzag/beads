@@ -1274,6 +1274,12 @@ var rootCmd = &cobra.Command{
 				maybeAutoPush(rootCtx)
 			}
 
+			// Event ledger: after this command's publication is complete,
+			// accelerate capture without ever blocking or failing the write.
+			if (commandDidWrite.Load() || commandDidExplicitDoltCommit) && !isReadOnlyCommand(cmd.Name()) {
+				maybeNotifyEventLedger(rootCtx)
+			}
+
 		}
 
 		if !proxiedServerMode {
