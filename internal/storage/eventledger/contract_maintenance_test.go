@@ -59,10 +59,27 @@ func (h *harness) retention(t *testing.T) {
 	p5 := f.commit("p5")
 
 	before := f.status().LastSeq
+	// The churn left no proven ledger row to anchor on: the pass commits its
+	// observation together with a marker before reading again. Interrupted
+	// there, it leaves no public trace, and the next run resumes exactly that
+	// observation.
+	f.interrupt(eventledger.Options{}, "after-observation", 1)
+	if n := f.describe("SELECT COUNT(*) FROM ledger_observation " + ledgerAsOf); n == "[0]" {
+		t.Fatal("observation was not committed with its marker")
+	}
+	if st := f.status(); st.LastSeq != before || st.PlanItems != 0 {
+		t.Fatalf("an unanchored observation changed public state: %+v", st)
+	}
 	if res := f.catchUp(eventledger.Options{}); !res.Gap {
 		t.Fatalf("evicted boundary did not record a gap: %+v", res)
 	}
-	f.expectAfter(before, seqOf(gap, ev(p2, b), ev(p4, d), ev(p5, e)))
+	// The observation is joined to a second, marker-anchored snapshot whose
+	// overlap with it cannot be proven: a second explicit gap, never assumed
+	// continuity.
+	f.expectAfter(before, seqOf(gap, ev(p2, b), ev(p4, d), ev(p5, e), gap))
+	if n := f.describe("SELECT COUNT(*) FROM ledger_observation " + ledgerAsOf); n != "[0]" {
+		t.Fatalf("anchored observation not cleared with its plan: %s", n)
+	}
 	for _, en := range f.entries() {
 		if en.Event.String == c {
 			t.Fatalf("unrecoverable reset-away addition %s appeared: %+v", c, en)

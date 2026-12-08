@@ -34,7 +34,11 @@ type planner struct {
 	anyPub  bool              // the ledger already holds publications
 	planned map[string]string // planned publication -> first parent
 	lastGap bool              // the last item of this plan is a gap
-	items   []planItem
+	// observed: the indexed state was reached by an observed transition
+	// with no unprovable interval since, so main's next move from it is
+	// itself observed. A gap clears it until the next observed state.
+	observed bool
+	items    []planItem
 }
 
 func (p *planner) add(it planItem) {
@@ -43,12 +47,16 @@ func (p *planner) add(it planItem) {
 	if it.Kind != kindAdvance {
 		p.lastGap = it.Kind == kindGap
 	}
+	if it.Kind == kindGap {
+		p.observed = false
+	}
 }
 
 // gap records unprovable coverage. Consecutive gaps within one plan are one
 // gap: an entry stands for unprovable coverage between its neighbors. A
 // later plan always records its own gap.
 func (p *planner) gap(note string) {
+	p.observed = false
 	if !p.lastGap {
 		p.add(planItem{Kind: kindGap, Note: note})
 	}
@@ -100,7 +108,7 @@ func (p *planner) advances(c, target string) (bool, error) {
 // and every not yet published commit on the first-parent path to each
 // observed state, oldest first.
 func buildPlan(ctx context.Context, q querier, through string, anyPub bool, steps []step) ([]planItem, error) {
-	p := &planner{ctx: ctx, q: q, through: through, anyPub: anyPub, planned: map[string]string{}}
+	p := &planner{ctx: ctx, q: q, through: through, anyPub: anyPub, planned: map[string]string{}, observed: through != ""}
 	for _, s := range steps {
 		if s.Gap != "" {
 			p.gap(s.Gap)
@@ -113,15 +121,17 @@ func buildPlan(ctx context.Context, q querier, through string, anyPub bool, step
 	return p.items, nil
 }
 
-// observe plans main's move to head. A reobserved head follows an
-// unprovable overlap and may repeat an earlier observation: if already
-// published, the indexed state moves to it without a notice, since no new
-// transition is proven.
+// observe plans main's move to head. A reobserved head may repeat an earlier
+// observation, so it raises no notice: an already published one only moves
+// the indexed state. A move counts as an ordinary first-parent advance (the
+// proof a populated table introduction needs) only when it follows an
+// observed state with no gap in between.
 func (p *planner) observe(head string, reobserved bool) error {
 	if err := validHash(head); err != nil {
 		return err
 	}
 	if head == p.through {
+		p.observed = true
 		return nil
 	}
 	// Never read the history of a commit whose object is gone (Dolt drops
@@ -144,7 +154,7 @@ func (p *planner) observe(head string, reobserved bool) error {
 		} else {
 			p.add(planItem{Kind: kindDiscontinuity, Commit: head, Note: fmt.Sprintf("%s moved from %s to already published %s", SourceBranch, orNone(p.through), head)})
 		}
-		p.through = head
+		p.through, p.observed = head, true
 		return nil
 	}
 	firstParent, err := p.ancestry(head)
@@ -189,21 +199,22 @@ func (p *planner) observe(head string, reobserved bool) error {
 		}
 		c = parent
 	}
-	ordinary := false
+	advance := false
 	if p.through != "" {
-		if ordinary, err = p.continuesFrom(fork); err != nil {
+		if advance, err = p.continuesFrom(fork); err != nil {
 			return err
 		}
-		if !ordinary {
+		if !advance && !reobserved {
 			p.add(planItem{Kind: kindDiscontinuity, Note: fmt.Sprintf("%s moved from %s to %s, which does not descend from it by first parent (fork point %s)", SourceBranch, p.through, head, orNone(fork))})
 		}
 	}
+	ordinary := advance && p.observed
 	slices.Reverse(chain)
 	for _, c := range chain {
 		p.add(planItem{Kind: kindPublication, Commit: c, Parent: firstParent[c], Basis: p.through, Ordinary: ordinary})
 		p.planned[c] = firstParent[c]
 	}
-	p.through = head
+	p.through, p.observed = head, true
 	return nil
 }
 

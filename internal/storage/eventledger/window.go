@@ -2,20 +2,19 @@ package eventledger
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 )
 
-// reflogRow is one DOLT_REFLOG() row: a ref moved to commit, at a recorded
-// time (second granularity; used only to compare two snapshots).
+// reflogRow is one DOLT_REFLOG() row: a ref moved to commit.
 type reflogRow struct {
-	Ref, Commit, At string
+	Ref, Commit string
 }
 
 // step is one ordered observation: main moved to Head, or coverage at this
-// point is unprovable (Gap holds the reason). Reobserved heads follow an
-// unprovable overlap between two snapshots and may repeat earlier ones.
+// point is unprovable (Gap holds the reason). A Reobserved head comes from a
+// stretch of the journal that may overlap an earlier observation, so it may
+// repeat a transition already recorded.
 type step struct {
 	Head, Gap  string
 	Reobserved bool
@@ -29,11 +28,6 @@ type position struct {
 	Count  int64
 	Last   string
 }
-
-var (
-	errMarkerUncertified = errors.New("capture marker has no retained predecessor")
-	errMarkerAbsent      = errors.New("capture marker absent from the source reflog")
-)
 
 // oldestFirst reverses a DOLT_REFLOG snapshot, which is emitted most recent
 // first.
@@ -112,111 +106,44 @@ func continueFrom(rows []reflogRow, from position) (steps []step, next position,
 		return nil, position{}, false
 	}
 	next = anchorAt(rows, at)
-	for j := len(rows) - 1; j > at; j-- {
-		if rows[j].Ref == ledgerRef {
-			if k, ok := certifiedAt(rows, rows[j].Commit); ok && k == j {
-				next = anchorAt(rows, j)
-			}
-			break
-		}
+	if k, ok := newestCertified(rows); ok && k > at {
+		next = anchorAt(rows, k)
 	}
 	return mains[from.Count:], next, true
 }
 
-// markerEnd locates the new marker and checks its transition is proven. A
-// marker the journal did not record at all is an unavailable observation,
-// not a foreign write.
-func markerEnd(rows []reflogRow, marker string) (int, error) {
-	if !slices.ContainsFunc(rows, func(r reflogRow) bool { return r.Ref == ledgerRef && r.Commit == marker }) {
-		return -1, errMarkerAbsent
+// newestCertified returns the newest ledger row that is a proven transition:
+// every record after it is retained in this snapshot.
+func newestCertified(rows []reflogRow) (int, bool) {
+	for j := len(rows) - 1; j >= 0; j-- {
+		if rows[j].Ref == ledgerRef {
+			if k, ok := certifiedAt(rows, rows[j].Commit); ok && k == j {
+				return j, true
+			}
+		}
 	}
-	if err := checkLedgerHead(rows, marker); err != nil {
-		return -1, err
-	}
-	if at, ok := certifiedAt(rows, marker); ok {
-		return at, nil
-	}
-	return -1, errMarkerUncertified
+	return -1, false
 }
 
-// recoverFrom builds the steps for an interval whose start is not provable
-// (initial capture, or the boundary was lost): an explicit gap, then every
-// retained main transition in order. first is the snapshot that found the
-// boundary unprovable; head was the ledger head when it was read, before the
-// marker. rows2 is the marker snapshot.
-//
-// first's transitions are kept even if the ring evicted them before rows2.
-// The two are proven contiguous when rows2 contains first's newest rows,
-// timestamps included, as one contiguous block before the marker: at least
-// two rows, or all of first. Only first's oldest rows (the ones a full ring
-// evicts first) may be missing from rows2; rows2 then continues exactly
-// after first. They are also contiguous when head is a proven transition in
-// rows2 and first's rows after head are a prefix of rows2's. Otherwise the
-// overlap is unprovable: a gap separates them, and rows2's heads are
-// re-observations, not proven new moves.
-func recoverFrom(first []reflogRow, head string, rows2 []reflogRow, marker, reason string) ([]step, position, error) {
-	end, err := markerEnd(rows2, marker)
-	if err != nil {
-		return nil, position{}, err
-	}
-	steps := []step{{Gap: reason}}
-	if len(first) == 0 {
-		return append(steps, mainHeads(rows2)...), anchorAt(rows2, end), nil
-	}
-	if after, ok := tailMatch(first, rows2[:end]); ok {
-		steps = append(steps, mainHeads(first)...)
-		steps = append(steps, mainHeads(rows2[after:])...)
-		return steps, anchorAt(rows2, end), nil
-	}
-	h1 := -1
-	for i, r := range first {
-		if r.Ref == ledgerRef && r.Commit == head {
-			h1 = i
+// headsSplit returns every main head in order. Heads before split may repeat
+// an earlier observation when prior is set; heads after a proven anchor at
+// split happened after it and are positively new.
+func headsSplit(rows []reflogRow, split int, prior bool) []step {
+	var out []step
+	for i, r := range rows {
+		if r.Ref == sourceRef {
+			out = append(out, step{Head: r.Commit, Reobserved: prior && i < split})
 		}
 	}
-	if h2, ok := certifiedAt(rows2, head); ok && h1 >= 0 {
-		after1, after2 := mainHeads(first[h1+1:]), mainHeads(rows2[h2+1:])
-		if len(after1) <= len(after2) && slices.Equal(after1, after2[:len(after1)]) {
-			steps = append(steps, mainHeads(first[:h1])...)
-			steps = append(steps, after2...)
-			return steps, anchorAt(rows2, end), nil
-		}
-	}
-	steps = append(steps, mainHeads(first)...)
-	steps = append(steps, step{Gap: fmt.Sprintf("source reflog may have evicted %s transitions between two capture observations", SourceBranch)})
-	for _, s := range mainHeads(rows2) {
-		s.Reobserved = true
-		steps = append(steps, s)
-	}
-	return steps, anchorAt(rows2, end), nil
+	return out
 }
 
-// tailMatch finds first's newest rows as the longest contiguous block of
-// rows and returns the index just after it. The block must hold at least two
-// rows, or all of first.
-func tailMatch(first, rows []reflogRow) (int, bool) {
-	last := len(first) - 1
-	best, bestLen := -1, 0
-	for p, r := range rows {
-		if r != first[last] {
-			continue
-		}
-		n := 1
-		for n <= last && n <= p && rows[p-n] == first[last-n] {
-			n++
-		}
-		if n > bestLen {
-			best, bestLen = p, n
-		}
-	}
-	if best < 0 || bestLen < min(2, len(first)) {
-		return -1, false
-	}
-	return best + 1, true
+func hasLedgerRow(rows []reflogRow, commit string) bool {
+	return slices.ContainsFunc(rows, func(r reflogRow) bool { return r.Ref == ledgerRef && r.Commit == commit })
 }
 
 func readReflog(ctx context.Context, q querier) ([]reflogRow, error) {
-	rows, err := q.QueryContext(ctx, "SELECT ref, COALESCE(CAST(ref_timestamp AS CHAR), ''), commit_hash FROM dolt_reflog()")
+	rows, err := q.QueryContext(ctx, "SELECT ref, commit_hash FROM dolt_reflog()")
 	if err != nil {
 		return nil, fmt.Errorf("event ledger: source reflog unavailable: %w", err)
 	}
@@ -224,7 +151,7 @@ func readReflog(ctx context.Context, q querier) ([]reflogRow, error) {
 	var out []reflogRow
 	for rows.Next() {
 		var r reflogRow
-		if err := rows.Scan(&r.Ref, &r.At, &r.Commit); err != nil {
+		if err := rows.Scan(&r.Ref, &r.Commit); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

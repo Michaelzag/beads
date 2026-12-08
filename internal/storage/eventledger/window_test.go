@@ -1,17 +1,15 @@
 package eventledger
 
 import (
-	"errors"
 	"strings"
 	"testing"
 )
 
-// snapshot builds oldest-first reflog rows from "ref:commit[@time]" pairs.
+// snapshot builds oldest-first reflog rows from "ref:commit" pairs.
 func snapshot(pairs ...string) []reflogRow {
 	var out []reflogRow
 	for _, p := range pairs {
-		ref, rest, _ := strings.Cut(p, ":")
-		commit, at, _ := strings.Cut(rest, "@")
+		ref, commit, _ := strings.Cut(p, ":")
 		switch ref {
 		case "main":
 			ref = sourceRef
@@ -20,7 +18,7 @@ func snapshot(pairs ...string) []reflogRow {
 		default:
 			ref = "refs/heads/" + ref
 		}
-		out = append(out, reflogRow{Ref: ref, Commit: commit, At: at})
+		out = append(out, reflogRow{Ref: ref, Commit: commit})
 	}
 	return out
 }
@@ -98,93 +96,51 @@ func TestContinueFrom(t *testing.T) {
 	}
 }
 
-func TestRecoverFrom(t *testing.T) {
+// TestAnchorSplit: only a ledger row proven in the same snapshot anchors it;
+// rows before the anchor may repeat an earlier observation, rows after it are
+// new, and a snapshot that merely looks like a continuation proves nothing.
+func TestAnchorSplit(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		first   []reflogRow
-		head    string
-		rows2   []reflogRow
-		want    string
-		next    position
-		wantErr error
-		errText string
+		name   string
+		rows   []reflogRow
+		prior  bool
+		want   string
+		anchor position
+		ok     bool
 	}{
 		{
-			name:  "first observation continued exactly by the marker snapshot",
-			first: snapshot("main:x", "ledger:L0", "ledger:H", "main:a"),
-			head:  "H",
-			rows2: snapshot("ledger:L0", "ledger:H", "main:a", "main:b", "ledger:M", "main:c"),
-			want:  "GAP x a b c", next: position{"M", 1, "c"},
+			name:  "rows after the newest proven ledger row are new",
+			rows:  snapshot("main:x", "ledger:L0", "main:a", "ledger:K", "main:b", "main:c"),
+			prior: true, want: "~x ~a b c", anchor: position{"K", 2, "c"}, ok: true,
 		},
 		{
-			name:  "a full ring evicted only first's oldest record",
-			first: snapshot("main:x@1", "ledger:H@1", "main:a@2", "main:b@3"),
-			head:  "H",
-			rows2: snapshot("ledger:H@2", "main:a@2", "main:b@3", "main:c@4", "ledger:M@5"),
-			want:  "GAP x a b c", next: position{"M", 0, ""},
+			name: "initial observation has nothing to repeat",
+			rows: snapshot("main:r", "ledger:L0", "ledger:I", "main:a"),
+			want: "r a", anchor: position{"I", 1, "a"}, ok: true,
 		},
 		{
-			name:  "nothing evicted between the two reads",
-			first: snapshot("main:x", "ledger:H", "main:a"),
-			head:  "H",
-			rows2: snapshot("main:x", "ledger:H", "main:a", "main:b", "ledger:M", "main:c"),
-			want:  "GAP x a b c", next: position{"M", 1, "c"},
+			name:  "a lone first-listed ledger row proves nothing",
+			rows:  snapshot("ledger:H", "main:a", "main:b"),
+			prior: true,
 		},
 		{
-			name:  "evicted overlap keeps the first observation and gaps the rest",
-			first: snapshot("main:x", "ledger:H", "main:a"),
-			head:  "H",
-			rows2: snapshot("main:b", "ledger:H", "ledger:M"),
-			want:  "GAP x a GAP ~b", next: position{"M", 0, ""},
-		},
-		{
-			name:    "marker without retained predecessor",
-			first:   snapshot("ledger:H"),
-			head:    "H",
-			rows2:   snapshot("main:a", "ledger:M"),
-			wantErr: errMarkerUncertified,
-		},
-		{
-			name:    "marker absent",
-			first:   snapshot("ledger:H"),
-			head:    "H",
-			rows2:   snapshot("ledger:H", "main:a"),
-			wantErr: errMarkerAbsent,
-		},
-		{
-			name:    "another ledger writer after the marker",
-			first:   snapshot("ledger:H"),
-			head:    "H",
-			rows2:   snapshot("ledger:H", "ledger:M", "ledger:X"),
-			errText: "another writer",
+			name:  "a repeated ledger row is not a proven transition",
+			rows:  snapshot("ledger:H", "main:a", "ledger:H"),
+			prior: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			steps, next, err := recoverFrom(tc.first, tc.head, tc.rows2, "M", "lost")
-			switch {
-			case tc.wantErr != nil:
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("err = %v, want %v", err, tc.wantErr)
-				}
-				return
-			case tc.errText != "":
-				if err == nil || !strings.Contains(err.Error(), tc.errText) {
-					t.Fatalf("err = %v, want containing %q", err, tc.errText)
-				}
-				return
-			case err != nil:
-				t.Fatalf("unexpected error: %v", err)
+			k, ok := newestCertified(tc.rows)
+			if ok != tc.ok {
+				t.Fatalf("anchor found = %v, want %v", ok, tc.ok)
 			}
-			if got := render(steps); got != tc.want || next != tc.next {
-				t.Fatalf("steps %q next %+v, want %q %+v", got, next, tc.want, tc.next)
+			if !ok {
+				return
+			}
+			if got := render(headsSplit(tc.rows, k, tc.prior)); got != tc.want || anchorAt(tc.rows, k) != tc.anchor {
+				t.Fatalf("steps %q anchor %+v, want %q %+v", got, anchorAt(tc.rows, k), tc.want, tc.anchor)
 			}
 		})
-	}
-}
-
-func TestMarkerAbsent(t *testing.T) {
-	if _, err := markerEnd(snapshot("main:a"), "M"); !errors.Is(err, errMarkerAbsent) {
-		t.Fatalf("err = %v, want %v", err, errMarkerAbsent)
 	}
 }
 

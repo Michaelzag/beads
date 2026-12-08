@@ -130,8 +130,9 @@ CREATE TABLE ledger_publications (
 // next plan item (ordinal, last native UUID consumed, first seq) when a large
 // publication spans batches; the publication ordinal counter; and the open
 // certified first-parent run. ledger_plan is the exact ordered plan; basis is
-// the main state a publication's transition came from and ordinary marks a
-// first-parent advance from that indexed state.
+// the main state a publication's transition came from and ordinary marks an
+// observed first-parent advance from that indexed state. ledger_observation
+// holds observed steps not yet anchored, committed with their marker.
 const privateSchema = `
 CREATE TABLE ledger_capture (
   id TINYINT NOT NULL PRIMARY KEY,
@@ -159,6 +160,12 @@ CREATE TABLE ledger_plan (
   basis CHAR(32) NULL,
   ordinary BOOLEAN NOT NULL,
   note VARCHAR(512) NULL
+);
+CREATE TABLE ledger_observation (
+  pos BIGINT NOT NULL PRIMARY KEY,
+  head CHAR(32) NULL,
+  gap VARCHAR(512) NULL,
+  reobserved BOOLEAN NOT NULL
 )`
 
 // requiredColumns is every table and column the producer reads; a
@@ -170,6 +177,7 @@ var requiredColumns = map[string]string{
 	"ledger_publications": "ordinal, commit_hash, parent_hash, first_seq, through_seq, legacy_prefix_id, legacy_ordinal",
 	"ledger_capture":      "id, marker_id, boundary_count, boundary_last, plan_boundary, plan_count, plan_last, plan_items, plan_pos, pub_ordinal, pub_after, pub_first_seq, last_ordinal, run_id, run_tip, run_depth",
 	"ledger_plan":         "pos, kind, commit_hash, parent_hash, basis, ordinary, note",
+	"ledger_observation":  "pos, head, gap, reobserved",
 }
 
 func statements(schema string) []string {

@@ -17,21 +17,21 @@ Native entries cover the Atlas feed types (`updated`, `status_changed`, `reopene
 
 ## Capture
 
-Each capture pass runs under the per-database indexer lock. It first validates the committed ledger: all six ledger tables with every column the producer uses, the singleton rows, the format and UUID identity, and a checkpoint entry matching the entry committed at `last_seq`. A missing, uncertain or foreign `bd-event-ledger` branch is refused and never reset.
+Each capture pass runs under the per-database indexer lock. It first validates the committed ledger: all seven ledger tables with every column the producer uses, the singleton rows, the format and UUID identity, and a checkpoint entry matching the entry committed at `last_seq`. A missing, uncertain or foreign `bd-event-ledger` branch is refused and never reset.
 
 The capture position is an anchor plus a count. The anchor is a ledger-branch commit whose transition is proven in a `DOLT_REFLOG()` snapshot, and it is the public `capture_boundary`. The count is the number of `main` rows after the anchor that were already captured, verified by the newest of them. A ledger row is a proven transition only if it occurs once and an earlier distinct ledger row is also retained. The reflog is a finite ring that GC truncates, and its oldest record lists every ref as if it had just moved.
 
-Each pass reads one snapshot. If the position is proven in it, the `main` rows after the captured ones are the new transitions. The next position is the newest proven ledger row in the same snapshot, so a quiet pass writes nothing. If the position is not proven (initial capture, or the ring no longer retains it), the pass:
+One rule decides what a snapshot proves: its transitions are planned only up to an anchor proven in that same snapshot.
 
-1. commits a fresh marker;
-2. reads a second snapshot, in which the marker must be a proven transition;
-3. plans an explicit gap, then every retained `main` transition of both snapshots.
+- **Position still proven.** The `main` rows after the captured ones are new. The next position is the newest proven ledger row, so a quiet pass writes nothing.
+- **Position not proven** (initial capture, or the ring no longer retains it). The plan is an explicit gap and every retained `main` transition, anchored on the snapshot's newest proven ledger row. Rows before that anchor may repeat transitions already recorded, so they are re-observations: they raise no notice, and an already published state only moves the indexed state. Rows after the anchor are positively new.
+- **No proven ledger row in the snapshot.** The observed steps are committed to the private `ledger_observation` table in the same commit as a fresh marker. A second snapshot is then anchored on the newest proven ledger row, normally that marker. The overlap between the two snapshots is not provable, so a gap separates them. If the second snapshot is unreadable or holds no proven anchor, nothing is planned and the committed observation is resumed by the next pass.
 
-The two snapshots are joined only where they are provably contiguous. Otherwise a further gap separates them, and repeated states are re-observations, not new moves. A snapshot that cannot be read, or a marker whose transition the journal did not retain, consumes nothing: the ledger lags and the next pass retries.
+A snapshot that cannot be read consumes nothing: the ledger lags.
 
 For each observed `main` state, the pass plans these items:
 
-- a discontinuity notice when `main` did not advance by first parent. Moving back onto a published commit that descends by first parent from the indexed tip is an advance, with no notice;
+- a discontinuity notice when `main` did not advance by first parent (not for re-observations). Moving back onto a published commit that descends by first parent from the indexed tip is an advance, with no notice;
 - every unpublished commit on the first-parent path back to an already published commit, oldest first. This includes side-branch commits that a merge published only as part of the merge, if `main` later moves onto them; their UUIDs get new entries linked by `prior_seq`.
 
 It commits this exact plan before applying any of it.
@@ -50,7 +50,7 @@ A gap entry is written when coverage cannot be proven. Consecutive gaps within o
 - **Before initialization.** Every initial capture starts with a gap. The reflog ring can be truncated, and no supported source state proves that its oldest record is the database's inception, so coverage before it is unprovable. The certified first-parent chain from the root follows. `history_gap` means coverage is unprovable, not that data was proven lost.
 - **Unprovable overlap.** The ring may have evicted transitions between a pass's two snapshots.
 - **Missing commit.** An observed `main` state, or a planned commit's first parent, is positively absent from `dolt_commits` (for example after GC, or in a shallow clone). Recoverable publications after it are kept.
-- **Snapshot.** An events table appears populated at a commit whose first parent has none, and `main` did not reach that commit by a first-parent advance from the indexed state, and the commit is not a merge. This is the shape of a flatten or compact squash, or of an initial capture. Rows the prior indexed `main` state already held are carried over and not republished. Any other rows have no provable original publication, so they are a gap, never native entries. A proven introduction (a first-parent advance, or a merge) publishes its rows normally.
+- **Snapshot.** An events table appears populated at a commit whose first parent has none, and the commit is neither a merge nor reached by an observed first-parent advance. An observed advance is a move from an observed indexed state with no gap in between; ancestry across a gap is not enough. This is the shape of a flatten or compact squash, or of an initial capture. Rows the prior indexed `main` state already held are carried over and not republished. Any other rows have no provable original publication, so they are a gap, never native entries. A proven introduction publishes its rows normally.
 - **Invalid native IDs.** A publication has native rows without a valid UUID.
 
 A gap sets `history_gap`, which never clears.

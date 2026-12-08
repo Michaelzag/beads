@@ -12,71 +12,99 @@ import (
 const planInsertChunk = 500
 
 // ErrObservationUnavailable reports that no ordered source observation could
-// establish where capture stands: the reflog could not be read, or its
-// journal did not retain the capture marker's transition. Nothing was
-// consumed; the ledger only lags until a later observation succeeds.
+// establish where capture stands: the reflog could not be read, or it holds
+// no proven ledger transition to anchor on. Nothing is planned; observations
+// already made stay committed for the next attempt.
 var ErrObservationUnavailable = errors.New("event ledger: source observation unavailable")
 
 // capture reads one ordered reflog snapshot and, when main moved since the
 // captured position, commits the exact plan for the new transitions before
 // any of it is applied. It reports false when nothing moved.
 //
-// From a provable position, the same snapshot yields the new transitions and
-// the next position: no marker commit is needed. When the position is not
-// provable (initial capture, or the journal no longer retains it), a fresh
-// marker is committed and a second snapshot gives an anchored position; the
-// plan is then an explicit gap and every retained transition of both
-// snapshots. A snapshot that cannot be read, or a marker whose transition the
-// journal does not retain, consumes nothing.
+// The single rule: a snapshot's transitions are planned only up to a proven
+// anchor, a ledger row that is a proven transition in that same snapshot.
+// From the completed position, if still proven, the new rows follow it. When
+// it is not (initial capture, or the ring no longer retains it), the plan is
+// an explicit gap and every retained transition, anchored on the newest
+// proven ledger row of the snapshot. If the snapshot has none, its observed
+// steps are committed durably together with a marker, and a second snapshot
+// is anchored on that marker. Rows before an anchor may repeat an earlier
+// observation; rows after it are positively new. Without any proven anchor
+// the observation is kept for the next attempt and nothing is planned.
 func capture(ctx context.Context, conn *sql.Conn, st *state) (bool, error) {
 	head, err := branchHead(ctx, conn)
 	if err != nil {
 		return false, err
 	}
-	first, err := readReflog(ctx, conn)
+	pending, err := loadObservation(ctx, conn)
+	if err != nil {
+		return false, err
+	}
+	rows, err := readReflog(ctx, conn)
 	if err != nil {
 		return false, fmt.Errorf("%w: %v", ErrObservationUnavailable, err)
 	}
-	if err := checkLedgerHead(first, head); err != nil {
+	if err := checkLedgerHead(rows, head); err != nil {
 		return false, err
 	}
-	var steps []step
-	var next position
-	ok := false
-	if st.boundary != "" {
-		steps, next, ok = continueFrom(first, position{st.boundary, st.boundaryCount, st.boundaryLast})
-		if ok && len(steps) == 0 {
-			return false, nil
+	if len(pending) == 0 && st.boundary != "" {
+		steps, next, ok := continueFrom(rows, position{st.boundary, st.boundaryCount, st.boundaryLast})
+		if ok {
+			if len(steps) == 0 {
+				return false, nil
+			}
+			return true, planSteps(ctx, conn, st, steps, next)
 		}
 	}
-	if !ok {
-		reason := fmt.Sprintf("capture boundary %s is no longer provably retained in the source reflog; %s transitions since it may be missing", st.boundary, SourceBranch)
-		if st.boundary == "" {
-			// No supported source state proves the oldest retained record is
-			// the database's inception, even when it shows a root commit.
-			reason = fmt.Sprintf("ledger initialized: coverage of %s before its oldest retained reflog state is unprovable; its recoverable first-parent publications follow", SourceBranch)
-		}
-		marker, err := commitMarker(ctx, conn)
-		if err != nil {
-			return false, err
-		}
-		rows2, err := readReflog(ctx, conn)
-		if err != nil {
-			return false, fmt.Errorf("%w: %v", ErrObservationUnavailable, err)
-		}
-		steps, next, err = recoverFrom(first, head, rows2, marker, reason)
-		if errors.Is(err, errMarkerUncertified) || errors.Is(err, errMarkerAbsent) {
-			return false, fmt.Errorf("%w: %v", ErrObservationUnavailable, err)
-		}
-		if err != nil {
-			return false, err
-		}
+	// Coverage since the last completed position (or ever, on initial
+	// capture) is unprovable; earlier committed observations stay first.
+	prior := st.boundary != "" || len(pending) > 0
+	steps := pending
+	switch {
+	case len(pending) > 0:
+		steps = append(steps, step{Gap: fmt.Sprintf("source reflog may have evicted %s transitions between two capture observations", SourceBranch)})
+	case st.boundary == "":
+		// No supported source state proves the oldest retained record is the
+		// database's inception, even when it shows a root commit.
+		steps = append(steps, step{Gap: fmt.Sprintf("ledger initialized: coverage of %s before its oldest retained reflog state is unprovable; its recoverable first-parent publications follow", SourceBranch)})
+	default:
+		steps = append(steps, step{Gap: fmt.Sprintf("capture boundary %s is no longer provably retained in the source reflog; %s transitions since it may be missing", st.boundary, SourceBranch)})
 	}
-	items, err := buildPlan(ctx, conn, st.through, st.lastOrdinal > 0, steps)
+	if k, ok := newestCertified(rows); ok {
+		return true, planSteps(ctx, conn, st, append(steps, headsSplit(rows, k, prior)...), anchorAt(rows, k))
+	}
+	observed := append(steps, headsSplit(rows, len(rows), prior)...)
+	marker, err := commitObservation(ctx, conn, observed)
 	if err != nil {
 		return false, err
 	}
-	return true, persistPlan(ctx, conn, st, next, items)
+	if err := injectFault("after-observation"); err != nil {
+		return false, err
+	}
+	rows2, err := readReflog(ctx, conn)
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", ErrObservationUnavailable, err)
+	}
+	if !hasLedgerRow(rows2, marker) {
+		return false, fmt.Errorf("%w: capture marker %s absent from the source reflog", ErrObservationUnavailable, marker)
+	}
+	if err := checkLedgerHead(rows2, marker); err != nil {
+		return false, err
+	}
+	k, ok := newestCertified(rows2)
+	if !ok {
+		return false, fmt.Errorf("%w: no proven ledger transition retained after capture marker %s", ErrObservationUnavailable, marker)
+	}
+	observed = append(observed, step{Gap: fmt.Sprintf("source reflog may have evicted %s transitions between two capture observations", SourceBranch)})
+	return true, planSteps(ctx, conn, st, append(observed, headsSplit(rows2, k, true)...), anchorAt(rows2, k))
+}
+
+func planSteps(ctx context.Context, conn *sql.Conn, st *state, steps []step, next position) error {
+	items, err := buildPlan(ctx, conn, st.through, st.lastOrdinal > 0, steps)
+	if err != nil {
+		return err
+	}
+	return persistPlan(ctx, conn, st, next, items)
 }
 
 func branchHead(ctx context.Context, q querier) (string, error) {
@@ -87,11 +115,53 @@ func branchHead(ctx context.Context, q querier) (string, error) {
 	return head, nil
 }
 
-func commitMarker(ctx context.Context, conn *sql.Conn) (string, error) {
-	if _, err := conn.ExecContext(ctx, "UPDATE ledger_capture SET marker_id = ? WHERE id = 1", uuid.NewString()); err != nil {
+func loadObservation(ctx context.Context, q querier) ([]step, error) {
+	rows, err := q.QueryContext(ctx, "SELECT head, gap, reobserved FROM ledger_observation ORDER BY pos")
+	if err != nil {
+		return nil, fmt.Errorf("event ledger: read pending observation: %w", err)
+	}
+	defer rows.Close()
+	var out []step
+	for rows.Next() {
+		var h, g sql.NullString
+		var s step
+		if err := rows.Scan(&h, &g, &s.Reobserved); err != nil {
+			return nil, err
+		}
+		s.Head, s.Gap = h.String, g.String
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// commitObservation records the observed steps and a fresh marker in one
+// ledger commit, before any later read can depend on retention it changes.
+func commitObservation(ctx context.Context, conn *sql.Conn, steps []step) (string, error) {
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM ledger_observation"); err != nil {
+		return "", fmt.Errorf("event ledger: clear observation: %w", err)
+	}
+	for i, s := range steps {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO ledger_observation (pos, head, gap, reobserved) VALUES (?, ?, ?, ?)",
+			i+1, nullString(s.Head), nullString(boundedNote(s.Gap)), s.Reobserved); err != nil {
+			return "", fmt.Errorf("event ledger: record observation: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE ledger_capture SET marker_id = ? WHERE id = 1", uuid.NewString()); err != nil {
 		return "", fmt.Errorf("event ledger: write capture marker: %w", err)
 	}
-	return commit(ctx, conn, "event ledger: capture marker")
+	marker, err := commit(ctx, tx, "event ledger: capture observation and marker")
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("event ledger: commit observation: %w", err)
+	}
+	return marker, nil
 }
 
 // persistPlan commits the exact plan and the position it ends at. The
@@ -103,8 +173,10 @@ func persistPlan(ctx context.Context, conn *sql.Conn, st *state, next position, 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM ledger_plan"); err != nil {
-		return fmt.Errorf("event ledger: clear plan: %w", err)
+	for _, table := range []string{"ledger_plan", "ledger_observation"} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table); err != nil {
+			return fmt.Errorf("event ledger: clear %s: %w", table, err)
+		}
 	}
 	msg := fmt.Sprintf("event ledger: capture boundary %s+%d, no new publications", next.Anchor, next.Count)
 	if len(items) == 0 {
