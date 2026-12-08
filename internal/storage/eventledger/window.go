@@ -142,6 +142,25 @@ func hasLedgerRow(rows []reflogRow, commit string) bool {
 	return slices.ContainsFunc(rows, func(r reflogRow) bool { return r.Ref == ledgerRef && r.Commit == commit })
 }
 
+// joinMarkerSnapshot joins a committed observation to the snapshot read after
+// its marker. Their overlap is unprovable, so a gap separates them, and the
+// snapshot's rows before its anchor are re-observations. With a proven
+// anchor it returns the plan's steps and the next position; otherwise
+// anchored is false and steps is the observation to keep, the snapshot's
+// heads included.
+func joinMarkerSnapshot(observed []step, rows2 []reflogRow, marker string) (steps []step, next position, anchored bool, err error) {
+	steps = append(slices.Clone(observed), step{Gap: fmt.Sprintf("source reflog may have evicted %s transitions between two capture observations", SourceBranch)})
+	if hasLedgerRow(rows2, marker) {
+		if err := checkLedgerHead(rows2, marker); err != nil {
+			return nil, position{}, false, err
+		}
+		if k, ok := newestCertified(rows2); ok {
+			return append(steps, headsSplit(rows2, k, true)...), anchorAt(rows2, k), true, nil
+		}
+	}
+	return append(steps, headsSplit(rows2, len(rows2), true)...), position{}, false, nil
+}
+
 func readReflog(ctx context.Context, q querier) ([]reflogRow, error) {
 	rows, err := q.QueryContext(ctx, "SELECT ref, commit_hash FROM dolt_reflog()")
 	if err != nil {

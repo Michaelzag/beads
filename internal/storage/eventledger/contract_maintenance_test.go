@@ -57,6 +57,9 @@ func (h *harness) retention(t *testing.T) {
 	_ = churn.Close()
 	e := f.event("label_added")
 	p5 := f.commit("p5")
+	// After recovering p5, the same retained stretch shows main moving back
+	// to p4: a genuine move, noticed even though p4 is published by then.
+	f.resetMain(p4)
 
 	before := f.status().LastSeq
 	// The churn left no proven ledger row to anchor on: the pass commits its
@@ -73,10 +76,14 @@ func (h *harness) retention(t *testing.T) {
 	if res := f.catchUp(eventledger.Options{}); !res.Gap {
 		t.Fatalf("evicted boundary did not record a gap: %+v", res)
 	}
-	// The observation is joined to a second, marker-anchored snapshot whose
-	// overlap with it cannot be proven: a second explicit gap, never assumed
-	// continuity.
-	f.expectAfter(before, seqOf(gap, ev(p2, b), ev(p4, d), ev(p5, e), gap))
+	// Within the retained stretch, p2 and p4 then p5 are new publications
+	// and the move back to p4 is a discontinuity. The observation is joined
+	// to a second, marker-anchored snapshot whose overlap with it cannot be
+	// proven: a second explicit gap, after which repeated states are silent.
+	f.expectAfter(before, seqOf(gap, ev(p2, b), ev(p4, d), ev(p5, e), disc, gap))
+	if st := f.status(); st.ThroughCommit != p4 {
+		t.Fatalf("indexed state %s, want %s", st.ThroughCommit, p4)
+	}
 	if n := f.describe("SELECT COUNT(*) FROM ledger_observation " + ledgerAsOf); n != "[0]" {
 		t.Fatalf("anchored observation not cleared with its plan: %s", n)
 	}

@@ -38,7 +38,10 @@ type planner struct {
 	// with no unprovable interval since, so main's next move from it is
 	// itself observed. A gap clears it until the next observed state.
 	observed bool
-	items    []planItem
+	// fresh: since the last observation boundary this stretch recovered a
+	// state no earlier observation recorded, so its later rows are new.
+	fresh bool
+	items []planItem
 }
 
 func (p *planner) add(it planItem) {
@@ -112,6 +115,7 @@ func buildPlan(ctx context.Context, q querier, through string, anyPub bool, step
 	for _, s := range steps {
 		if s.Gap != "" {
 			p.gap(s.Gap)
+			p.fresh = false
 			continue
 		}
 		if err := p.observe(s.Head, s.Reobserved); err != nil {
@@ -122,10 +126,12 @@ func buildPlan(ctx context.Context, q querier, through string, anyPub bool, step
 }
 
 // observe plans main's move to head. A reobserved head may repeat an earlier
-// observation, so it raises no notice: an already published one only moves
-// the indexed state. A move counts as an ordinary first-parent advance (the
-// proof a populated table introduction needs) only when it follows an
-// observed state with no gap in between.
+// observation, so if already published it only moves the indexed state, with
+// no notice. That holds only until the stretch recovers a state no earlier
+// observation recorded: every later row of the same ordered stretch is after
+// it, so its moves are genuine and raise notices. A move counts as an
+// ordinary first-parent advance (the proof a populated table introduction
+// needs) only when it follows an observed state with no gap in between.
 func (p *planner) observe(head string, reobserved bool) error {
 	if err := validHash(head); err != nil {
 		return err
@@ -149,7 +155,7 @@ func (p *planner) observe(head string, reobserved bool) error {
 		if err != nil {
 			return err
 		}
-		if advance || reobserved {
+		if advance || (reobserved && !p.fresh) {
 			p.add(planItem{Kind: kindAdvance, Commit: head})
 		} else {
 			p.add(planItem{Kind: kindDiscontinuity, Commit: head, Note: fmt.Sprintf("%s moved from %s to already published %s", SourceBranch, orNone(p.through), head)})
@@ -204,7 +210,7 @@ func (p *planner) observe(head string, reobserved bool) error {
 		if advance, err = p.continuesFrom(fork); err != nil {
 			return err
 		}
-		if !advance && !reobserved {
+		if !advance {
 			p.add(planItem{Kind: kindDiscontinuity, Note: fmt.Sprintf("%s moved from %s to %s, which does not descend from it by first parent (fork point %s)", SourceBranch, p.through, head, orNone(fork))})
 		}
 	}
@@ -214,7 +220,7 @@ func (p *planner) observe(head string, reobserved bool) error {
 		p.add(planItem{Kind: kindPublication, Commit: c, Parent: firstParent[c], Basis: p.through, Ordinary: ordinary})
 		p.planned[c] = firstParent[c]
 	}
-	p.through, p.observed = head, true
+	p.through, p.observed, p.fresh = head, true, true
 	return nil
 }
 

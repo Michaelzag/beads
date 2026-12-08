@@ -144,6 +144,36 @@ func TestAnchorSplit(t *testing.T) {
 	}
 }
 
+// TestJoinMarkerSnapshot: a readable marker snapshot is planned only on a
+// proven anchor; otherwise every head it observed joins the retained
+// observation, behind an explicit gap.
+func TestJoinMarkerSnapshot(t *testing.T) {
+	observed := []step{{Gap: "lost"}, {Head: "x", Reobserved: true}}
+	for _, tc := range []struct {
+		name     string
+		rows2    []reflogRow
+		want     string
+		anchored bool
+	}{
+		{"anchored on the proven marker", snapshot("ledger:H", "main:x", "main:a", "ledger:M", "main:b"), "GAP ~x GAP ~x ~a b", true},
+		{"marker absent: retained", snapshot("ledger:H", "main:x", "main:a"), "GAP ~x GAP ~x ~a", false},
+		{"marker unproven: retained", snapshot("main:x", "ledger:M", "main:a"), "GAP ~x GAP ~x ~a", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			steps, _, anchored, err := joinMarkerSnapshot(observed, tc.rows2, "M")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := render(steps); got != tc.want || anchored != tc.anchored {
+				t.Fatalf("steps %q anchored %v, want %q %v", got, anchored, tc.want, tc.anchored)
+			}
+		})
+	}
+	if _, _, _, err := joinMarkerSnapshot(observed, snapshot("ledger:H", "ledger:M", "ledger:X"), "M"); err == nil || !strings.Contains(err.Error(), "another writer") {
+		t.Fatalf("foreign ledger write after the marker: %v", err)
+	}
+}
+
 func TestLockNameBounded(t *testing.T) {
 	if got := LockName("beads/" + Branch); got != "bd_event_ledger:beads" {
 		t.Fatalf("revision-qualified name = %q", got)

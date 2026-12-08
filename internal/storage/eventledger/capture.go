@@ -29,8 +29,9 @@ var ErrObservationUnavailable = errors.New("event ledger: source observation una
 // proven ledger row of the snapshot. If the snapshot has none, its observed
 // steps are committed durably together with a marker, and a second snapshot
 // is anchored on that marker. Rows before an anchor may repeat an earlier
-// observation; rows after it are positively new. Without any proven anchor
-// the observation is kept for the next attempt and nothing is planned.
+// observation; rows after it are positively new. A readable snapshot that
+// still has no proven anchor joins the committed observation too, and
+// nothing is planned until a later attempt finds one.
 func capture(ctx context.Context, conn *sql.Conn, st *state) (bool, error) {
 	head, err := branchHead(ctx, conn)
 	if err != nil {
@@ -85,18 +86,19 @@ func capture(ctx context.Context, conn *sql.Conn, st *state) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("%w: %v", ErrObservationUnavailable, err)
 	}
-	if !hasLedgerRow(rows2, marker) {
-		return false, fmt.Errorf("%w: capture marker %s absent from the source reflog", ErrObservationUnavailable, marker)
-	}
-	if err := checkLedgerHead(rows2, marker); err != nil {
+	steps, next, anchored, err := joinMarkerSnapshot(observed, rows2, marker)
+	if err != nil {
 		return false, err
 	}
-	k, ok := newestCertified(rows2)
-	if !ok {
-		return false, fmt.Errorf("%w: no proven ledger transition retained after capture marker %s", ErrObservationUnavailable, marker)
+	if anchored {
+		return true, planSteps(ctx, conn, st, steps, next)
 	}
-	observed = append(observed, step{Gap: fmt.Sprintf("source reflog may have evicted %s transitions between two capture observations", SourceBranch)})
-	return true, planSteps(ctx, conn, st, append(observed, headsSplit(rows2, k, true)...), anchorAt(rows2, k))
+	// A readable snapshot still unanchored is kept too, before returning:
+	// the next attempt resumes every transition observed so far.
+	if _, err := commitObservation(ctx, conn, steps); err != nil {
+		return false, err
+	}
+	return false, fmt.Errorf("%w: no proven ledger transition retained after capture marker %s", ErrObservationUnavailable, marker)
 }
 
 func planSteps(ctx context.Context, conn *sql.Conn, st *state, steps []step, next position) error {
