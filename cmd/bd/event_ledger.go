@@ -139,7 +139,7 @@ func printEventLedgerStatus(st eventledger.Status) {
 	fmt.Printf("  last seq %d entry %s\n", st.LastSeq, st.LastEntryID)
 	fmt.Printf("  through %s, capture boundary %s, history gap %v\n", orDash(st.ThroughCommit), orDash(st.CaptureBoundary), st.HistoryGap)
 	if st.PlanItems > 0 {
-		fmt.Printf("  pending plan %d/%d (certified marker %v, publication in progress %v)\n", st.PlanPos, st.PlanItems, st.PlanVerified, st.PublicationInProgress)
+		fmt.Printf("  pending plan %d/%d (publication in progress %v)\n", st.PlanPos, st.PlanItems, st.PublicationInProgress)
 	}
 }
 

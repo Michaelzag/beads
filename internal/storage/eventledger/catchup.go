@@ -155,23 +155,20 @@ func run(ctx context.Context, db *sql.DB, database string, opts Options, notify 
 	if err != nil {
 		return res, err
 	}
-	// A pending plan is finished first; then one fresh interval is captured
-	// and applied, so a single run also covers publications made after an
-	// interrupted plan's marker. A notification applies one batch only.
+	// A pending plan is finished first; then one fresh observation is
+	// captured and applied, so a single run also covers publications made
+	// after an interrupted plan. A notification applies one batch only.
 	for {
 		if st.planBoundary == "" {
 			if notify || res.Captured {
 				break
 			}
-			quiet, prior, err := quietCheck(ctx, s.conn, st)
+			captured, err := capture(ctx, s.conn, &st)
 			if err != nil {
 				return res, err
 			}
-			if quiet {
+			if !captured {
 				break
-			}
-			if err := capture(ctx, s.conn, &st, prior); err != nil {
-				return res, err
 			}
 			res.Captured = true
 			continue

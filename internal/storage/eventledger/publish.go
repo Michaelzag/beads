@@ -46,9 +46,13 @@ func (b *batch) schema(hash string) (schemaInfo, error) {
 // the committed capture state, so a large publication spans batches without
 // replay or loss.
 //
-// An events table that appears already holding native rows (its first parent
-// has none, as after a flatten or compact squash) proves no original
-// publication of those rows: that is an explicit gap, never a baseline.
+// Where the first parent has no events table, every row present was added
+// by this commit. That is proven original publication when main reached the
+// commit by an ordinary first-parent advance from the indexed state, or when
+// the commit is a merge. Otherwise (initial capture, or after a
+// discontinuity such as a flatten or compact squash) rows that were already
+// in the prior main state are carried over, not published, and any others
+// have no provable original publication: an explicit gap, never a baseline.
 // A later publication of an already published UUID is a distinct entry
 // linked by prior_seq; its UUID is never replaced.
 func (b *batch) publish(it planItem, budget int) (bool, error) {
@@ -84,17 +88,17 @@ func (b *batch) publish(it planItem, budget int) (bool, error) {
 	col := func(name string) string { return "s." + pfx + name }
 	if b.st.pubOrdinal == 0 {
 		if !parentHasEvents {
-			var n int64
-			if err := b.tx.QueryRowContext(b.ctx, "SELECT COUNT(*) FROM "+src).Scan(&n); err != nil {
-				return false, fail(fmt.Errorf("count rows at %s: %w", c, err))
-			}
-			if n > 0 {
-				if err := b.notice(kindGap, fmt.Sprintf("publication %s: events table introduced already holding %d native rows; their original publications are unprovable", c, n)); err != nil {
-					return false, err
+			proven := it.Ordinary
+			if !proven {
+				parents, err := commitParents(b.ctx, b.tx, c)
+				if err != nil {
+					return false, fail(err)
 				}
-				return true, b.start(it, true)
+				proven = len(parents) > 1
 			}
-			return true, b.start(it, false)
+			if !proven {
+				return true, b.snapshot(it, src)
+			}
 		}
 		var invalid int64
 		if err := b.tx.QueryRowContext(b.ctx, "SELECT COUNT(*) FROM "+src+" AND NOT ("+col("id")+" REGEXP '"+uuidPattern+"')").Scan(&invalid); err != nil {
@@ -146,6 +150,46 @@ ORDER BY `+col("id")+` LIMIT ?`, b.st.lastSeq, b.st.pubOrdinal, c, b.st.pubAfter
 		return false, nil // more may remain: continue in the next batch
 	}
 	return true, b.complete(it, true)
+}
+
+// snapshot accounts for an events table that appears populated without a
+// proven original publication: rows already present in the prior indexed
+// main state are carried over; the rest are an explicit gap. It publishes
+// no native rows.
+func (b *batch) snapshot(it planItem, src string) error {
+	q := "SELECT COUNT(*) FROM " + src
+	basis := ""
+	if it.Basis != "" && validHash(it.Basis) == nil {
+		exists, err := commitExists(b.ctx, b.tx, it.Basis)
+		if err != nil {
+			return fmt.Errorf("event ledger: probe %s: %w", it.Basis, err)
+		}
+		if exists {
+			info, err := b.schema(it.Basis)
+			if err != nil {
+				return err
+			}
+			if info.events {
+				basis = it.Basis
+				q += " AND s.id NOT IN (SELECT id FROM events AS OF '" + basis + "')"
+			}
+		}
+	}
+	var n int64
+	if err := b.tx.QueryRowContext(b.ctx, q).Scan(&n); err != nil {
+		return &itemError{item: it, err: fmt.Errorf("count rows at %s: %w", it.Commit, err)}
+	}
+	if n == 0 {
+		return b.start(it, false)
+	}
+	note := fmt.Sprintf("publication %s: events table introduced holding %d native rows with no provable original publication", it.Commit, n)
+	if basis != "" {
+		note = fmt.Sprintf("publication %s: events table introduced holding %d native rows absent from the prior %s state %s; their original publications are unprovable", it.Commit, n, SourceBranch, basis)
+	}
+	if err := b.notice(kindGap, note); err != nil {
+		return err
+	}
+	return b.start(it, true)
 }
 
 // start begins and immediately completes a publication with no additions.

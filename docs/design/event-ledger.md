@@ -17,13 +17,17 @@ Native entries cover the Atlas feed types (`updated`, `status_changed`, `reopene
 
 ## Capture
 
-Each capture pass runs under the per-database indexer lock. It first validates the committed ledger (metadata, format, producer state); a missing, uncertain or foreign `bd-event-ledger` branch is refused and never reset. Then it:
+Each capture pass runs under the per-database indexer lock. It first validates the committed ledger: all six ledger tables with every column the producer uses, the singleton rows, the format and UUID identity, and a checkpoint entry matching the entry committed at `last_seq`. A missing, uncertain or foreign `bd-event-ledger` branch is refused and never reset.
 
-1. Commits a unique marker on the ledger branch.
-2. Reads one `DOLT_REFLOG()` snapshot.
-3. Takes the `main` transitions between the last completed marker and the new one.
+The capture position is an anchor plus a count. The anchor is a ledger-branch commit whose transition is proven in a `DOLT_REFLOG()` snapshot, and it is the public `capture_boundary`. The count is the number of `main` rows after the anchor that were already captured, verified by the newest of them. A ledger row is a proven transition only if it occurs once and an earlier distinct ledger row is also retained. The reflog is a finite ring that GC truncates, and its oldest record lists every ref as if it had just moved.
 
-A marker counts as a proven boundary only if an earlier distinct ledger-branch row is also retained. The reflog is a finite ring that GC truncates, and its oldest record lists every ref as if it had just moved. If the new marker's own transition is not provable, a second marker follows immediately, with the first as its predecessor. Transitions already proven by the quiet check's earlier snapshot are kept. If the ring evicted the boundary between the two snapshots, the ledger head taken under the lock aligns them, and an overlap it cannot align is a gap.
+Each pass reads one snapshot. If the position is proven in it, the `main` rows after the captured ones are the new transitions. The next position is the newest proven ledger row in the same snapshot, so a quiet pass writes nothing. If the position is not proven (initial capture, or the ring no longer retains it), the pass:
+
+1. commits a fresh marker;
+2. reads a second snapshot, in which the marker must be a proven transition;
+3. plans an explicit gap, then every retained `main` transition of both snapshots.
+
+The two snapshots are joined only where they are provably contiguous. Otherwise a further gap separates them, and repeated states are re-observations, not new moves. A snapshot that cannot be read, or a marker whose transition the journal did not retain, consumes nothing: the ledger lags and the next pass retries.
 
 For each observed `main` state, the pass plans these items:
 
@@ -38,15 +42,15 @@ The pass then applies the plan in bounded batches. Each batch is one ledger comm
 - the consumed plan position, including progress inside a publication larger than one batch (its ordinal, last UUID and first seq);
 - the public checkpoint.
 
-A publication's `ledger_publications` row, its certification and `through_commit` are written only with its last rows. A discontinuity toward commits not yet published leaves `through_commit` unchanged. `capture_boundary` advances only with the final batch of a plan whose marker was certified. After a crash, any uncommitted ledger work is discarded, and the same plan resumes from its committed position.
+A publication's `ledger_publications` row, its certification and `through_commit` are written only with its last rows. A discontinuity toward commits not yet published leaves `through_commit` unchanged. The capture position advances only with the plan's final batch. After a crash, any uncommitted ledger work is discarded, and the same plan resumes from its committed position.
 
-A gap entry is written when coverage cannot be proven. Consecutive gaps from planning are one gap, because a gap stands for the interval between its neighbors:
+A gap entry is written when coverage cannot be proven. Consecutive gaps within one plan are one gap, because a gap stands for the interval between its neighbors; each later plan records its own:
 
-- **Unprovable boundary.** The previous boundary is no longer provably retained, for example after ring eviction, GC or restore into a new database. The recoverable first-parent suffix follows the gap.
+- **Unprovable position.** The previous capture position is no longer proven, for example after ring eviction, GC or restore into a new database. The recoverable first-parent suffix follows the gap.
 - **Before initialization.** Every initial capture starts with a gap. The reflog ring can be truncated, and no supported source state proves that its oldest record is the database's inception, so coverage before it is unprovable. The certified first-parent chain from the root follows. `history_gap` means coverage is unprovable, not that data was proven lost.
-- **Unprovable observation.** The reflog cannot be read while `main` can, or it does not retain two consecutive markers. The pass records a gap and `main`'s current first-parent history, and keeps the last certified `capture_boundary`. A source that cannot be read at all is an error (lag), never loss.
+- **Unprovable overlap.** The ring may have evicted transitions between a pass's two snapshots.
 - **Missing commit.** An observed `main` state, or a planned commit's first parent, is positively absent from `dolt_commits` (for example after GC, or in a shallow clone). Recoverable publications after it are kept.
-- **Snapshot.** An events table appears already holding native rows, because its first parent has no events table. This is what a flatten or compact squash produces. No original publication of those rows is provable, so they are never published as native entries.
+- **Snapshot.** An events table appears populated at a commit whose first parent has none, and `main` did not reach that commit by a first-parent advance from the indexed state, and the commit is not a merge. This is the shape of a flatten or compact squash, or of an initial capture. Rows the prior indexed `main` state already held are carried over and not republished. Any other rows have no provable original publication, so they are a gap, never native entries. A proven introduction (a first-parent advance, or a merge) publishes its rows normally.
 - **Invalid native IDs.** A publication has native rows without a valid UUID.
 
 A gap sets `history_gap`, which never clears.
@@ -78,6 +82,6 @@ Maintenance:
 - a divergent move interrupted between batches, and a first-parent return to a published commit;
 - one publication spanning batches, interrupted and resumed;
 - a shallow clone whose history ends at a missing commit;
-- flatten snapshots, before and after initialization;
+- flatten snapshots, before and after initialization, and proven table introductions (first-parent advance and merge);
 - controlled GC;
 - backup and restore.

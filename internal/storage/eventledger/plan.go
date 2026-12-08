@@ -18,32 +18,39 @@ type planItem struct {
 	// accounted commits.
 	Commit string
 	Parent string // publication first parent; empty for a root commit
-	Note   string
+	// Basis is the indexed main state the publication's transition came
+	// from; Ordinary marks a first-parent advance from it, as opposed to an
+	// initial capture or a discontinuity.
+	Basis    string
+	Ordinary bool
+	Note     string
 }
 
-// planner turns an observation window into an exact ordered plan.
+// planner turns ordered observations into an exact ordered plan.
 type planner struct {
 	ctx     context.Context
 	q       querier
 	through string
 	anyPub  bool              // the ledger already holds publications
 	planned map[string]string // planned publication -> first parent
-	lastGap bool              // the last ledger entry or planned item is a gap
+	lastGap bool              // the last item of this plan is a gap
 	items   []planItem
 }
 
-func (p *planner) add(kind, commit, parent, note string) {
-	p.items = append(p.items, planItem{Pos: int64(len(p.items) + 1), Kind: kind, Commit: commit, Parent: parent, Note: boundedNote(note)})
-	if kind != kindAdvance {
-		p.lastGap = kind == kindGap
+func (p *planner) add(it planItem) {
+	it.Pos, it.Note = int64(len(p.items)+1), boundedNote(it.Note)
+	p.items = append(p.items, it)
+	if it.Kind != kindAdvance {
+		p.lastGap = it.Kind == kindGap
 	}
 }
 
-// gap records unprovable coverage. Consecutive gaps are one gap: an entry
-// stands for unprovable coverage between its neighbors.
+// gap records unprovable coverage. Consecutive gaps within one plan are one
+// gap: an entry stands for unprovable coverage between its neighbors. A
+// later plan always records its own gap.
 func (p *planner) gap(note string) {
 	if !p.lastGap {
-		p.add(kindGap, "", "", note)
+		p.add(planItem{Kind: kindGap, Note: note})
 	}
 }
 
@@ -92,21 +99,25 @@ func (p *planner) advances(c, target string) (bool, error) {
 // coverage, a discontinuity notice when main did not advance by first parent,
 // and every not yet published commit on the first-parent path to each
 // observed state, oldest first.
-func buildPlan(ctx context.Context, q querier, through string, anyPub, lastGap bool, w window) ([]planItem, error) {
-	p := &planner{ctx: ctx, q: q, through: through, anyPub: anyPub, planned: map[string]string{}, lastGap: lastGap}
-	for _, s := range w.Steps {
+func buildPlan(ctx context.Context, q querier, through string, anyPub bool, steps []step) ([]planItem, error) {
+	p := &planner{ctx: ctx, q: q, through: through, anyPub: anyPub, planned: map[string]string{}}
+	for _, s := range steps {
 		if s.Gap != "" {
 			p.gap(s.Gap)
 			continue
 		}
-		if err := p.observe(s.Head); err != nil {
+		if err := p.observe(s.Head, s.Reobserved); err != nil {
 			return nil, err
 		}
 	}
 	return p.items, nil
 }
 
-func (p *planner) observe(head string) error {
+// observe plans main's move to head. A reobserved head follows an
+// unprovable overlap and may repeat an earlier observation: if already
+// published, the indexed state moves to it without a notice, since no new
+// transition is proven.
+func (p *planner) observe(head string, reobserved bool) error {
 	if err := validHash(head); err != nil {
 		return err
 	}
@@ -128,10 +139,10 @@ func (p *planner) observe(head string) error {
 		if err != nil {
 			return err
 		}
-		if advance {
-			p.add(kindAdvance, head, "", "")
+		if advance || reobserved {
+			p.add(planItem{Kind: kindAdvance, Commit: head})
 		} else {
-			p.add(kindDiscontinuity, head, "", fmt.Sprintf("%s moved from %s to already published %s", SourceBranch, orNone(p.through), head))
+			p.add(planItem{Kind: kindDiscontinuity, Commit: head, Note: fmt.Sprintf("%s moved from %s to already published %s", SourceBranch, orNone(p.through), head)})
 		}
 		p.through = head
 		return nil
@@ -178,18 +189,18 @@ func (p *planner) observe(head string) error {
 		}
 		c = parent
 	}
+	ordinary := false
 	if p.through != "" {
-		advance, err := p.continuesFrom(fork)
-		if err != nil {
+		if ordinary, err = p.continuesFrom(fork); err != nil {
 			return err
 		}
-		if !advance {
-			p.add(kindDiscontinuity, "", "", fmt.Sprintf("%s moved from %s to %s, which does not descend from it by first parent (fork point %s)", SourceBranch, p.through, head, orNone(fork)))
+		if !ordinary {
+			p.add(planItem{Kind: kindDiscontinuity, Note: fmt.Sprintf("%s moved from %s to %s, which does not descend from it by first parent (fork point %s)", SourceBranch, p.through, head, orNone(fork))})
 		}
 	}
 	slices.Reverse(chain)
 	for _, c := range chain {
-		p.add(kindPublication, c, firstParent[c], "")
+		p.add(planItem{Kind: kindPublication, Commit: c, Parent: firstParent[c], Basis: p.through, Ordinary: ordinary})
 		p.planned[c] = firstParent[c]
 	}
 	p.through = head

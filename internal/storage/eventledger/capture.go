@@ -11,118 +11,72 @@ import (
 
 const planInsertChunk = 500
 
-// observation is a certified window read before the capture marker; capture
-// keeps every transition it proved.
-type observation struct {
-	w    window
-	rows []reflogRow
-}
+// ErrObservationUnavailable reports that no ordered source observation could
+// establish where capture stands: the reflog could not be read, or its
+// journal did not retain the capture marker's transition. Nothing was
+// consumed; the ledger only lags until a later observation succeeds.
+var ErrObservationUnavailable = errors.New("event ledger: source observation unavailable")
 
-// quietCheck proves, from one reflog snapshot, that main has not moved since
-// the completed boundary, so no marker or plan commit is needed. A certified
-// non-quiet snapshot is returned for capture to keep. An unreadable snapshot
-// is not an error here: capture classifies it.
-func quietCheck(ctx context.Context, q querier, st state) (bool, *observation, error) {
-	if st.boundary == "" {
-		return false, nil, nil
-	}
-	rows, err := readReflog(ctx, q)
-	if err != nil {
-		return false, nil, nil
-	}
-	w, err := analyzeWindow(rows, st.boundary, "")
-	if errors.Is(err, errNoChange) {
-		head, err := sourceHead(ctx, q)
-		if err != nil {
-			return false, nil, err
-		}
-		if head == st.through {
-			return true, nil, nil
-		}
-		return false, &observation{w: w, rows: rows}, nil
-	}
-	if err != nil || !w.Certified {
-		return false, nil, err
-	}
-	return false, &observation{w: w, rows: rows}, nil
-}
-
-func sourceHead(ctx context.Context, q querier) (string, error) {
-	var head string
-	if err := q.QueryRowContext(ctx, "SELECT DOLT_HASHOF(?)", SourceBranch).Scan(&head); err != nil {
-		return "", fmt.Errorf("event ledger: read %s head: %w", SourceBranch, err)
-	}
-	return head, validHash(head)
-}
-
-// capture commits a fresh unique marker on the ledger branch, reads one
-// ordered reflog snapshot, and commits the exact plan for the interval
-// between the completed boundary and that marker before any of it is applied.
+// capture reads one ordered reflog snapshot and, when main moved since the
+// captured position, commits the exact plan for the new transitions before
+// any of it is applied. It reports false when nothing moved.
 //
-// If the marker's own transition is not provable, a second marker follows
-// immediately: its predecessor is the first. If the journal does not retain
-// even that, or cannot be read while the source itself is readable, the
-// observation coverage is unprovable: the plan is an explicit gap and main's
-// current first-parent history, and the completed boundary is not advanced.
-// A source that cannot be read at all is an error, never loss.
-func capture(ctx context.Context, conn *sql.Conn, st *state, prior *observation) error {
-	anchor, err := branchHead(ctx, conn)
+// From a provable position, the same snapshot yields the new transitions and
+// the next position: no marker commit is needed. When the position is not
+// provable (initial capture, or the journal no longer retains it), a fresh
+// marker is committed and a second snapshot gives an anchored position; the
+// plan is then an explicit gap and every retained transition of both
+// snapshots. A snapshot that cannot be read, or a marker whose transition the
+// journal does not retain, consumes nothing.
+func capture(ctx context.Context, conn *sql.Conn, st *state) (bool, error) {
+	head, err := branchHead(ctx, conn)
 	if err != nil {
-		return err
+		return false, err
 	}
-	lastGap, err := lastEntryIsGap(ctx, conn, st.lastSeq)
+	first, err := readReflog(ctx, conn)
 	if err != nil {
-		return err
+		return false, fmt.Errorf("%w: %v", ErrObservationUnavailable, err)
 	}
-	var marker string
-	var w window
-	for attempt := 0; ; attempt++ {
-		if marker, err = commitMarker(ctx, conn); err != nil {
-			return err
-		}
-		rows, readErr := readReflog(ctx, conn)
-		if readErr != nil {
-			if _, err := sourceHead(ctx, conn); err != nil {
-				return readErr
-			}
-			return fallback(ctx, conn, st, marker, lastGap, fmt.Sprintf("source reflog unreadable (%v)", readErr))
-		}
-		if prior != nil {
-			w, err = reconcile(prior.w, prior.rows, rows, st.boundary, marker, anchor)
-		} else {
-			w, err = analyzeWindow(rows, st.boundary, marker)
-		}
-		if !errors.Is(err, errMarkerUncertified) && !errors.Is(err, errMarkerAbsent) {
-			break
-		}
-		if attempt == 1 {
-			return fallback(ctx, conn, st, marker, lastGap, "source reflog does not retain two consecutive capture markers")
+	if err := checkLedgerHead(first, head); err != nil {
+		return false, err
+	}
+	var steps []step
+	var next position
+	ok := false
+	if st.boundary != "" {
+		steps, next, ok = continueFrom(first, position{st.boundary, st.boundaryCount, st.boundaryLast})
+		if ok && len(steps) == 0 {
+			return false, nil
 		}
 	}
-	if err != nil {
-		return err
+	if !ok {
+		reason := fmt.Sprintf("capture boundary %s is no longer provably retained in the source reflog; %s transitions since it may be missing", st.boundary, SourceBranch)
+		if st.boundary == "" {
+			// No supported source state proves the oldest retained record is
+			// the database's inception, even when it shows a root commit.
+			reason = fmt.Sprintf("ledger initialized: coverage of %s before its oldest retained reflog state is unprovable; its recoverable first-parent publications follow", SourceBranch)
+		}
+		marker, err := commitMarker(ctx, conn)
+		if err != nil {
+			return false, err
+		}
+		rows2, err := readReflog(ctx, conn)
+		if err != nil {
+			return false, fmt.Errorf("%w: %v", ErrObservationUnavailable, err)
+		}
+		steps, next, err = recoverFrom(first, head, rows2, marker, reason)
+		if errors.Is(err, errMarkerUncertified) || errors.Is(err, errMarkerAbsent) {
+			return false, fmt.Errorf("%w: %v", ErrObservationUnavailable, err)
+		}
+		if err != nil {
+			return false, err
+		}
 	}
-	items, err := buildPlan(ctx, conn, st.through, st.lastOrdinal > 0, lastGap, w)
+	items, err := buildPlan(ctx, conn, st.through, st.lastOrdinal > 0, steps)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return persistPlan(ctx, conn, st, marker, true, items)
-}
-
-func fallback(ctx context.Context, conn *sql.Conn, st *state, marker string, lastGap bool, reason string) error {
-	head, err := sourceHead(ctx, conn)
-	if err != nil {
-		return err
-	}
-	w := window{Steps: []step{
-		{Gap: fmt.Sprintf("%s; coverage of %s since capture boundary %s is unprovable", reason, SourceBranch, orNone(st.boundary))},
-		{Head: head},
-	}}
-	items, err := buildPlan(ctx, conn, st.through, st.lastOrdinal > 0, lastGap, w)
-	if err != nil {
-		return err
-	}
-	return persistPlan(ctx, conn, st, marker, false, items)
+	return true, persistPlan(ctx, conn, st, next, items)
 }
 
 func branchHead(ctx context.Context, q querier) (string, error) {
@@ -133,17 +87,6 @@ func branchHead(ctx context.Context, q querier) (string, error) {
 	return head, nil
 }
 
-func lastEntryIsGap(ctx context.Context, q querier, lastSeq int64) (bool, error) {
-	if lastSeq == 0 {
-		return false, nil
-	}
-	var kind string
-	if err := q.QueryRowContext(ctx, "SELECT kind FROM ledger_events WHERE seq = ?", lastSeq).Scan(&kind); err != nil {
-		return false, fmt.Errorf("event ledger: read last entry: %w", err)
-	}
-	return kind == kindGap, nil
-}
-
 func commitMarker(ctx context.Context, conn *sql.Conn) (string, error) {
 	if _, err := conn.ExecContext(ctx, "UPDATE ledger_capture SET marker_id = ? WHERE id = 1", uuid.NewString()); err != nil {
 		return "", fmt.Errorf("event ledger: write capture marker: %w", err)
@@ -151,13 +94,10 @@ func commitMarker(ctx context.Context, conn *sql.Conn) (string, error) {
 	return commit(ctx, conn, "event ledger: capture marker")
 }
 
-// persistPlan commits the exact plan. Only a certified marker becomes the
-// public completed boundary, immediately for an empty plan or with the
-// plan's final batch.
-func persistPlan(ctx context.Context, conn *sql.Conn, st *state, marker string, verified bool, items []planItem) error {
-	if len(items) == 0 && !verified {
-		return nil
-	}
+// persistPlan commits the exact plan and the position it ends at. The
+// position becomes the public capture boundary with the plan's final batch,
+// or at once for an empty plan.
+func persistPlan(ctx context.Context, conn *sql.Conn, st *state, next position, items []planItem) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -166,31 +106,35 @@ func persistPlan(ctx context.Context, conn *sql.Conn, st *state, marker string, 
 	if _, err := tx.ExecContext(ctx, "DELETE FROM ledger_plan"); err != nil {
 		return fmt.Errorf("event ledger: clear plan: %w", err)
 	}
-	msg := fmt.Sprintf("event ledger: capture boundary %s, no new publications", marker)
+	msg := fmt.Sprintf("event ledger: capture boundary %s+%d, no new publications", next.Anchor, next.Count)
 	if len(items) == 0 {
-		if _, err := tx.ExecContext(ctx, "UPDATE ledger_checkpoint SET capture_boundary = ? WHERE id = 1", marker); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE ledger_checkpoint SET capture_boundary = ? WHERE id = 1", next.Anchor); err != nil {
+			return fmt.Errorf("event ledger: advance boundary: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE ledger_capture SET boundary_count = ?, boundary_last = ? WHERE id = 1", next.Count, nullString(next.Last)); err != nil {
 			return fmt.Errorf("event ledger: advance boundary: %w", err)
 		}
 	} else {
 		for start := 0; start < len(items); start += planInsertChunk {
 			chunk := items[start:min(start+planInsertChunk, len(items))]
-			q := "INSERT INTO ledger_plan (pos, kind, commit_hash, parent_hash, note) VALUES "
-			args := make([]any, 0, 5*len(chunk))
+			q := "INSERT INTO ledger_plan (pos, kind, commit_hash, parent_hash, basis, ordinary, note) VALUES "
+			args := make([]any, 0, 7*len(chunk))
 			for i, it := range chunk {
 				if i > 0 {
 					q += ", "
 				}
-				q += "(?, ?, ?, ?, ?)"
-				args = append(args, it.Pos, it.Kind, nullString(it.Commit), nullString(it.Parent), nullString(it.Note))
+				q += "(?, ?, ?, ?, ?, ?, ?)"
+				args = append(args, it.Pos, it.Kind, nullString(it.Commit), nullString(it.Parent), nullString(it.Basis), it.Ordinary, nullString(it.Note))
 			}
 			if _, err := tx.ExecContext(ctx, q, args...); err != nil {
 				return fmt.Errorf("event ledger: write plan: %w", err)
 			}
 		}
-		if _, err := tx.ExecContext(ctx, "UPDATE ledger_capture SET plan_boundary = ?, plan_verified = ?, plan_items = ?, plan_pos = 0 WHERE id = 1", marker, verified, len(items)); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE ledger_capture SET plan_boundary = ?, plan_count = ?, plan_last = ?, plan_items = ?, plan_pos = 0 WHERE id = 1",
+			next.Anchor, next.Count, nullString(next.Last), len(items)); err != nil {
 			return fmt.Errorf("event ledger: record plan: %w", err)
 		}
-		msg = fmt.Sprintf("event ledger: capture plan for marker %s (%d items, certified %v)", marker, len(items), verified)
+		msg = fmt.Sprintf("event ledger: capture plan to %s+%d (%d items)", next.Anchor, next.Count, len(items))
 	}
 	if err := injectFault("before-plan-commit"); err != nil {
 		return err
@@ -202,9 +146,9 @@ func persistPlan(ctx context.Context, conn *sql.Conn, st *state, marker string, 
 		return fmt.Errorf("event ledger: commit plan: %w", err)
 	}
 	if len(items) == 0 {
-		st.boundary = marker
+		st.boundary, st.boundaryCount, st.boundaryLast = next.Anchor, next.Count, next.Last
 	} else {
-		st.planBoundary, st.planVerified, st.planItems, st.planPos = marker, verified, int64(len(items)), 0
+		st.planBoundary, st.planCount, st.planLast, st.planItems, st.planPos = next.Anchor, next.Count, next.Last, int64(len(items)), 0
 	}
 	return nil
 }

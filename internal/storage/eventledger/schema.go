@@ -123,19 +123,24 @@ CREATE TABLE ledger_publications (
 
 // privateSchema is producer-owned capture state. Readers never use it.
 //
-// ledger_capture holds the last marker written; the pending plan's end
-// marker, whether that marker was certified (only a certified marker becomes
-// the public capture_boundary), and its consumed position; the in-progress
-// publication of the next plan item (ordinal, last native UUID consumed and
-// first seq) when a large publication spans batches; the publication ordinal
-// counter; and the open certified first-parent run. ledger_plan is the exact
-// ordered plan for the pending interval.
+// ledger_capture holds the last marker written; the completed capture
+// position (the public capture_boundary anchor plus the count and newest of
+// the main reflog rows after it already captured); the pending plan's end
+// position and consumed plan position; the in-progress publication of the
+// next plan item (ordinal, last native UUID consumed, first seq) when a large
+// publication spans batches; the publication ordinal counter; and the open
+// certified first-parent run. ledger_plan is the exact ordered plan; basis is
+// the main state a publication's transition came from and ordinary marks a
+// first-parent advance from that indexed state.
 const privateSchema = `
 CREATE TABLE ledger_capture (
   id TINYINT NOT NULL PRIMARY KEY,
   marker_id CHAR(36) NULL,
+  boundary_count BIGINT NOT NULL,
+  boundary_last CHAR(32) NULL,
   plan_boundary CHAR(32) NULL,
-  plan_verified BOOLEAN NOT NULL,
+  plan_count BIGINT NOT NULL,
+  plan_last CHAR(32) NULL,
   plan_items BIGINT NOT NULL,
   plan_pos BIGINT NOT NULL,
   pub_ordinal BIGINT NULL,
@@ -151,8 +156,21 @@ CREATE TABLE ledger_plan (
   kind VARCHAR(16) NOT NULL,
   commit_hash CHAR(32) NULL,
   parent_hash CHAR(32) NULL,
+  basis CHAR(32) NULL,
+  ordinary BOOLEAN NOT NULL,
   note VARCHAR(512) NULL
 )`
+
+// requiredColumns is every table and column the producer reads; a
+// committed branch lacking any of them is not this ledger.
+var requiredColumns = map[string]string{
+	"ledger_meta":         "id, ledger_id, format, zero_entry_id",
+	"ledger_checkpoint":   "id, through_commit, last_seq, last_entry_id, capture_boundary, history_gap",
+	"ledger_events":       "seq, entry_id, kind, ordinal, commit_hash, event_id, prior_seq, issue_id, event_type, actor, old_value, new_value, comment, created_at, repository_id, project_id, provenance_version, provenance_signature, provenance_issue_id, note",
+	"ledger_publications": "ordinal, commit_hash, parent_hash, first_seq, through_seq, legacy_prefix_id, legacy_ordinal",
+	"ledger_capture":      "id, marker_id, boundary_count, boundary_last, plan_boundary, plan_count, plan_last, plan_items, plan_pos, pub_ordinal, pub_after, pub_first_seq, last_ordinal, run_id, run_tip, run_depth",
+	"ledger_plan":         "pos, kind, commit_hash, parent_hash, basis, ordinary, note",
+}
 
 func statements(schema string) []string {
 	var out []string

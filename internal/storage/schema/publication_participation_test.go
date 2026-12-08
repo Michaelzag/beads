@@ -82,9 +82,8 @@ func TestPublicationParticipation(t *testing.T) {
 		"internal/storage/eventledger/apply.go:applyBatch":     "", // only reached from run under the ledger lock
 		"internal/storage/eventledger/apply.go:tryBatch":       "", // only reached from applyBatch
 		"internal/storage/eventledger/capture.go:capture":      "", // only reached from run under the ledger lock
-		"internal/storage/eventledger/capture.go:fallback":     "", // only reached from capture
 		"internal/storage/eventledger/capture.go:commitMarker": "", // only reached from capture
-		"internal/storage/eventledger/capture.go:persistPlan":  "", // only reached from capture and fallback
+		"internal/storage/eventledger/capture.go:persistPlan":  "", // only reached from capture
 	}
 	// Method dispatch through storage interfaces is covered by the runtime
 	// concurrency matrix rather than this syntactic caller check.

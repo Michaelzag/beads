@@ -29,13 +29,19 @@ func injectFault(point string) error {
 // state is the indexer's view of the ledger head: public checkpoint plus
 // private capture progress.
 type state struct {
-	through      string
-	lastSeq      int64
-	lastEntry    string
-	boundary     string
-	historyGap   bool
+	through    string
+	lastSeq    int64
+	lastEntry  string
+	historyGap bool
+	// The completed capture position: anchor (public capture_boundary) and
+	// the main rows after it already captured.
+	boundary      string
+	boundaryCount int64
+	boundaryLast  string
+	// The pending plan and the position it ends at.
 	planBoundary string
-	planVerified bool
+	planCount    int64
+	planLast     string
 	planItems    int64
 	planPos      int64
 	// The in-progress publication (plan item planPos+1), if any.
@@ -50,19 +56,20 @@ type state struct {
 
 func loadState(ctx context.Context, q querier) (state, error) {
 	var st state
-	var through, boundary, planBoundary, pubAfter, runID, runTip sql.NullString
-	var pubOrdinal, pubFirst, runDepth sql.NullInt64
+	var through, boundary, boundaryLast, planBoundary, planLast, pubAfter, runID, runTip sql.NullString
+	var planCount, pubOrdinal, pubFirst, runDepth sql.NullInt64
 	err := q.QueryRowContext(ctx, `SELECT c.through_commit, c.last_seq, c.last_entry_id, c.capture_boundary, c.history_gap,
-  p.plan_boundary, p.plan_verified, p.plan_items, p.plan_pos, p.pub_ordinal, p.pub_after, p.pub_first_seq,
-  p.last_ordinal, p.run_id, p.run_tip, p.run_depth
+  p.boundary_count, p.boundary_last, p.plan_boundary, p.plan_count, p.plan_last, p.plan_items, p.plan_pos,
+  p.pub_ordinal, p.pub_after, p.pub_first_seq, p.last_ordinal, p.run_id, p.run_tip, p.run_depth
 FROM ledger_checkpoint c, ledger_capture p WHERE c.id = 1 AND p.id = 1`).Scan(
 		&through, &st.lastSeq, &st.lastEntry, &boundary, &st.historyGap,
-		&planBoundary, &st.planVerified, &st.planItems, &st.planPos, &pubOrdinal, &pubAfter, &pubFirst,
-		&st.lastOrdinal, &runID, &runTip, &runDepth)
+		&st.boundaryCount, &boundaryLast, &planBoundary, &planCount, &planLast, &st.planItems, &st.planPos,
+		&pubOrdinal, &pubAfter, &pubFirst, &st.lastOrdinal, &runID, &runTip, &runDepth)
 	if err != nil {
 		return state{}, fmt.Errorf("%w: read ledger state: %v", ErrUnavailable, err)
 	}
-	st.through, st.boundary, st.planBoundary = through.String, boundary.String, planBoundary.String
+	st.through, st.boundary, st.boundaryLast = through.String, boundary.String, boundaryLast.String
+	st.planBoundary, st.planCount, st.planLast = planBoundary.String, planCount.Int64, planLast.String
 	st.pubOrdinal, st.pubAfter, st.pubFirstSeq = pubOrdinal.Int64, pubAfter.String, pubFirst.Int64
 	st.runID, st.runTip, st.runDepth = runID.String, runTip.String, runDepth.Int64
 	return st, nil
@@ -121,7 +128,7 @@ func applyBatch(ctx context.Context, conn *sql.Conn, st *state, batchSize, event
 }
 
 func loadPlan(ctx context.Context, q querier, after int64, limit int) ([]planItem, error) {
-	rows, err := q.QueryContext(ctx, "SELECT pos, kind, commit_hash, parent_hash, note FROM ledger_plan WHERE pos > ? ORDER BY pos LIMIT ?", after, limit)
+	rows, err := q.QueryContext(ctx, "SELECT pos, kind, commit_hash, parent_hash, basis, ordinary, note FROM ledger_plan WHERE pos > ? ORDER BY pos LIMIT ?", after, limit)
 	if err != nil {
 		return nil, fmt.Errorf("event ledger: read capture plan: %w", err)
 	}
@@ -129,11 +136,11 @@ func loadPlan(ctx context.Context, q querier, after int64, limit int) ([]planIte
 	var out []planItem
 	for rows.Next() {
 		var it planItem
-		var c, p, n sql.NullString
-		if err := rows.Scan(&it.Pos, &it.Kind, &c, &p, &n); err != nil {
+		var c, p, b, n sql.NullString
+		if err := rows.Scan(&it.Pos, &it.Kind, &c, &p, &b, &it.Ordinary, &n); err != nil {
 			return nil, err
 		}
-		it.Commit, it.Parent, it.Note = c.String, p.String, n.String
+		it.Commit, it.Parent, it.Basis, it.Note = c.String, p.String, b.String, n.String
 		out = append(out, it)
 	}
 	return out, rows.Err()
@@ -198,10 +205,8 @@ func tryBatch(ctx context.Context, conn *sql.Conn, st state, items []planItem, u
 	}
 	final := b.st.planPos == b.st.planItems
 	if final {
-		if b.st.planVerified {
-			b.st.boundary = b.st.planBoundary
-		}
-		b.st.planBoundary, b.st.planVerified, b.st.planItems, b.st.planPos = "", false, 0, 0
+		b.st.boundary, b.st.boundaryCount, b.st.boundaryLast = b.st.planBoundary, b.st.planCount, b.st.planLast
+		b.st.planBoundary, b.st.planCount, b.st.planLast, b.st.planItems, b.st.planPos = "", 0, "", 0, 0
 		if _, err := tx.ExecContext(ctx, "DELETE FROM ledger_plan"); err != nil {
 			return st, batchCounts{}, fmt.Errorf("event ledger: clear plan: %w", err)
 		}
@@ -237,9 +242,9 @@ func writeProgress(ctx context.Context, tx *sql.Tx, st state) error {
 	if st.runID != "" {
 		depth = sql.NullInt64{Int64: st.runDepth, Valid: true}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE ledger_capture SET plan_boundary = ?, plan_verified = ?, plan_items = ?, plan_pos = ?,
+	if _, err := tx.ExecContext(ctx, `UPDATE ledger_capture SET boundary_count = ?, boundary_last = ?, plan_boundary = ?, plan_count = ?, plan_last = ?, plan_items = ?, plan_pos = ?,
   pub_ordinal = ?, pub_after = ?, pub_first_seq = ?, last_ordinal = ?, run_id = ?, run_tip = ?, run_depth = ? WHERE id = 1`,
-		nullString(st.planBoundary), st.planVerified, st.planItems, st.planPos,
+		st.boundaryCount, nullString(st.boundaryLast), nullString(st.planBoundary), st.planCount, nullString(st.planLast), st.planItems, st.planPos,
 		nullInt(st.pubOrdinal), nullString(st.pubAfter), nullInt(st.pubFirstSeq), st.lastOrdinal,
 		nullString(st.runID), nullString(st.runTip), depth); err != nil {
 		return fmt.Errorf("event ledger: write capture progress: %w", err)

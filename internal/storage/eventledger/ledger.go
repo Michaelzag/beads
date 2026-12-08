@@ -31,9 +31,6 @@ type Status struct {
 	// completely applied; zero when no plan is pending.
 	PlanItems int64
 	PlanPos   int64
-	// PlanVerified: the pending plan ends at a certified capture marker, so
-	// completing it advances CaptureBoundary.
-	PlanVerified bool
 	// PublicationInProgress: the next plan item is a publication whose
 	// native additions are partly committed.
 	PublicationInProgress bool
@@ -200,7 +197,7 @@ func Init(ctx context.Context, db *sql.DB, database string) (Status, error) {
 	}{
 		{"INSERT INTO ledger_meta (id, ledger_id, format, zero_entry_id) VALUES (1, ?, ?, ?)", []any{uuid.NewString(), Format, zero}},
 		{"INSERT INTO ledger_checkpoint (id, through_commit, last_seq, last_entry_id, capture_boundary, history_gap) VALUES (1, NULL, 0, ?, NULL, FALSE)", []any{zero}},
-		{"INSERT INTO ledger_capture (id, plan_verified, plan_items, plan_pos, last_ordinal) VALUES (1, FALSE, 0, 0, 0)", nil},
+		{"INSERT INTO ledger_capture (id, boundary_count, plan_count, plan_items, plan_pos, last_ordinal) VALUES (1, 0, 0, 0, 0, 0)", nil},
 	} {
 		if _, err := tx.ExecContext(ctx, stmt.q, stmt.args...); err != nil {
 			return Status{}, fmt.Errorf("event ledger: seed: %w", err)
@@ -230,7 +227,10 @@ func ReadStatus(ctx context.Context, db *sql.DB, database string) (Status, error
 }
 
 // readStatus reads every value AS OF the committed branch head, never a
-// working set. It returns ErrUnavailable when the branch has no ledger.
+// working set. It returns ErrUnavailable unless that head is a supported
+// ledger: all six ledger tables with every column the producer uses, the
+// singleton rows, a supported format and UUID identity, and a checkpoint
+// whose last entry is the committed entry at last_seq.
 func readStatus(ctx context.Context, q querier) (Status, error) {
 	var head string
 	if err := q.QueryRowContext(ctx, "SELECT DOLT_HASHOF(?)", Branch).Scan(&head); err != nil {
@@ -243,23 +243,42 @@ func readStatus(ctx context.Context, q querier) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	if !tables["ledger_meta"] {
-		return Status{}, fmt.Errorf("%w: branch %s has no ledger_meta", ErrUnavailable, Branch)
+	for table, cols := range requiredColumns {
+		if !tables[table] {
+			return Status{}, fmt.Errorf("%w: branch %s has no %s", ErrUnavailable, Branch, table)
+		}
+		rows, err := q.QueryContext(ctx, fmt.Sprintf("SELECT %s FROM %s AS OF '%s' LIMIT 0", cols, table, head))
+		if err != nil {
+			return Status{}, fmt.Errorf("%w: %s lacks ledger columns: %v", ErrUnavailable, table, err)
+		}
+		_ = rows.Close()
 	}
 	st := Status{Initialized: true, Head: head}
 	var through, boundary, planBoundary sql.NullString
 	err = q.QueryRowContext(ctx, fmt.Sprintf(`SELECT m.ledger_id, m.format, m.zero_entry_id,
   c.through_commit, c.last_seq, c.last_entry_id, c.capture_boundary, c.history_gap,
-  p.plan_boundary, p.plan_items, p.plan_pos, p.plan_verified, p.pub_ordinal IS NOT NULL
+  p.plan_boundary, p.plan_items, p.plan_pos, p.pub_ordinal IS NOT NULL
 FROM ledger_meta AS OF '%[1]s' AS m, ledger_checkpoint AS OF '%[1]s' AS c, ledger_capture AS OF '%[1]s' AS p
 WHERE m.id = 1 AND c.id = 1 AND p.id = 1`, head)).Scan(&st.LedgerID, &st.Format, &st.ZeroEntryID,
 		&through, &st.LastSeq, &st.LastEntryID, &boundary, &st.HistoryGap,
-		&planBoundary, &st.PlanItems, &st.PlanPos, &st.PlanVerified, &st.PublicationInProgress)
+		&planBoundary, &st.PlanItems, &st.PlanPos, &st.PublicationInProgress)
 	if err != nil {
 		return Status{}, fmt.Errorf("%w: read committed ledger state: %v", ErrUnavailable, err)
 	}
 	if st.Format != Format {
 		return Status{}, fmt.Errorf("%w: unsupported ledger format %d", ErrUnavailable, st.Format)
+	}
+	if uuid.Validate(st.LedgerID) != nil || uuid.Validate(st.ZeroEntryID) != nil {
+		return Status{}, fmt.Errorf("%w: ledger identity is not a UUID", ErrUnavailable)
+	}
+	want := st.ZeroEntryID
+	if st.LastSeq > 0 {
+		if err := q.QueryRowContext(ctx, fmt.Sprintf("SELECT entry_id FROM ledger_events AS OF '%s' WHERE seq = ?", head), st.LastSeq).Scan(&want); err != nil {
+			return Status{}, fmt.Errorf("%w: checkpoint entry %d unreadable: %v", ErrUnavailable, st.LastSeq, err)
+		}
+	}
+	if st.LastEntryID != want {
+		return Status{}, fmt.Errorf("%w: checkpoint entry %s is not the committed entry at seq %d", ErrUnavailable, st.LastEntryID, st.LastSeq)
 	}
 	st.ThroughCommit, st.CaptureBoundary = through.String, boundary.String
 	if !planBoundary.Valid {

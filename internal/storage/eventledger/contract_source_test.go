@@ -162,9 +162,10 @@ func (h *harness) missingHistory(t *testing.T) {
 }
 
 // maintenanceSnapshot: a flatten publishes the whole events table at a
-// commit whose first parent has none. Those rows have no provable original
-// publication: an explicit gap, never republished native entries. A ledger
-// first initialized after a flatten and GC has no native baseline at all.
+// commit whose first parent has none, reached by a discontinuity. Rows the
+// prior main state already held are carried over, never republished as
+// native entries; a ledger first initialized after a flatten and GC has no
+// prior state, so the snapshot is an explicit gap with no native baseline.
 func (h *harness) maintenanceSnapshot(t *testing.T) {
 	f := h.newFixture(t, "ledger_flatten")
 	f.init()
@@ -177,11 +178,10 @@ func (h *harness) maintenanceSnapshot(t *testing.T) {
 	}
 	flat := f.head("main")
 	mark := f.status().LastSeq
-	f.catchUp(eventledger.Options{})
-	f.expectAfter(mark, seqOf(disc, gap))
-	if note := f.entries()[mark+1].Note.String; !strings.Contains(note, "introduced already holding 1 native rows") {
-		t.Fatalf("snapshot gap reason %q", note)
+	if res := f.catchUp(eventledger.Options{}); res.Gap {
+		t.Fatalf("flatten of a fully captured state recorded a gap: %+v", res)
 	}
+	f.expectAfter(mark, disc)
 	if p := f.publication(flat); p.FirstSeq.Valid || p.LegacyID.Valid {
 		t.Fatalf("flatten snapshot publication %+v", p)
 	}
@@ -208,10 +208,76 @@ func (h *harness) maintenanceSnapshot(t *testing.T) {
 		t.Fatalf("snapshot rows published as native baseline: %v", got)
 	}
 	g.expectAfter(0, seqOf(gap, gap))
+	if note := g.entries()[1].Note.String; !strings.Contains(note, "no provable original publication") {
+		t.Fatalf("snapshot gap reason %q", note)
+	}
 	c := g.event("label_added")
 	q3 := g.commit("q3 after flatten")
 	g.catchUp(eventledger.Options{})
 	g.expectAfter(2, ev(q3, c))
+	g.invariants()
+	g.payloads()
+}
+
+// introduction: an events table that appears already populated is an
+// ordinary publication when main reached it by a first-parent advance from
+// the indexed state, and when it is a merge; its rows are native additions.
+func (h *harness) introduction(t *testing.T) {
+	plain := func(name string) *fixture {
+		if _, err := h.admin.ExecContext(h.ctx, "CREATE DATABASE `"+name+"`"); err != nil {
+			t.Fatal(err)
+		}
+		f := h.attach(t, name)
+		f.exec("CREATE TABLE notes (id INT PRIMARY KEY)")
+		f.commit("schema: notes only")
+		return f
+	}
+	f := plain("ledger_introduce")
+	f.init()
+	f.catchUp(eventledger.Options{})
+	mark := f.status().LastSeq
+	f.exec(eventsDDL)
+	a, b := f.event("updated"), f.event("closed")
+	intro := f.commit("ordinary: events table introduced with rows")
+	if res := f.catchUp(eventledger.Options{}); res.Gap {
+		t.Fatalf("ordinary introduction recorded a gap: %+v", res)
+	}
+	f.expectAfter(mark, ev(intro, a, b))
+	if p := f.publication(intro); !p.LegacyID.Valid {
+		t.Fatalf("ordinary introduction not certified: %+v", p)
+	}
+	f.invariants()
+	f.payloads()
+
+	// main jumps (a discontinuity) onto a merge whose first parent has no
+	// events table: the merge still publishes the side branch's additions.
+	g := plain("ledger_introduce_merge")
+	g.init()
+	g.catchUp(eventledger.Options{})
+	base := g.head("main")
+	g.exec("CALL DOLT_CHECKOUT('-b', 'side', ?)", base)
+	g.exec(eventsDDL)
+	x := g.event("label_added")
+	g.commit("side: events table with a row")
+	y := g.event("dependency_added")
+	g.commit("side: another row")
+	g.exec("CALL DOLT_CHECKOUT('-b', 'integ', ?)", base)
+	g.exec("INSERT INTO notes VALUES (1)")
+	g.commit("integ: notes")
+	var merge, ff, conflicts, msg string
+	if err := g.main.QueryRowContext(g.ctx, "CALL DOLT_MERGE('side', '--no-ff', '-m', 'merge side')").Scan(&merge, &ff, &conflicts, &msg); err != nil {
+		t.Fatal(err)
+	}
+	g.exec("CALL DOLT_CHECKOUT('main')")
+	g.exec("INSERT INTO notes VALUES (2)")
+	g.commit("main: diverging notes")
+	g.catchUp(eventledger.Options{})
+	mark = g.status().LastSeq
+	g.resetMain(merge)
+	if res := g.catchUp(eventledger.Options{}); res.Gap {
+		t.Fatalf("merge introduction recorded a gap: %+v", res)
+	}
+	g.expectAfter(mark, seqOf(disc, ev(merge, x, y)))
 	g.invariants()
 	g.payloads()
 }
