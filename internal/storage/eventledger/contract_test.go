@@ -58,6 +58,7 @@ func TestCommittedPublicationLedgerContract(t *testing.T) {
 	t.Run("divergent_move_and_first_parent_advance", h.divergence)
 	t.Run("large_publication_across_batches", h.largePublication)
 	t.Run("missing_source_history", h.missingHistory)
+	t.Run("shallow_clone_of_beads_schema", h.shallowBeadsSchema)
 	t.Run("maintenance_snapshot_is_not_native", h.maintenanceSnapshot)
 	t.Run("proven_table_introduction_is_native", h.introduction)
 	t.Run("controlled_gc", h.gc)

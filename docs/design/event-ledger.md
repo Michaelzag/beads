@@ -81,7 +81,7 @@ Maintenance:
 - multi-batch interruption and resume, including notices;
 - a divergent move interrupted between batches, and a first-parent return to a published commit;
 - one publication spanning batches, interrupted and resumed;
-- a shallow clone whose history ends at a missing commit;
+- a shallow clone whose history ends at a missing commit, including a migrated Beads database whose oldest available commit already holds the Beads tables, views and foreign keys (init clears that inherited schema on the ledger branch only);
 - flatten snapshots, before and after initialization, and proven table introductions (first-parent advance and merge);
 - controlled GC;
 - backup and restore.

@@ -171,7 +171,7 @@ func Init(ctx context.Context, db *sql.DB, database string) (Status, error) {
 	if dirty != 0 {
 		return Status{}, fmt.Errorf("event ledger: branch %s has uncommitted changes that are not ledger work; refusing to modify it", Branch)
 	}
-	tables, err := listTables(ctx, s.conn)
+	drops, err := clearStatements(ctx, s.conn)
 	if err != nil {
 		return Status{}, err
 	}
@@ -180,9 +180,9 @@ func Init(ctx context.Context, db *sql.DB, database string) (Status, error) {
 		return Status{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, t := range tables {
-		if _, err := tx.ExecContext(ctx, "DROP TABLE `"+t+"`"); err != nil {
-			return Status{}, fmt.Errorf("event ledger: clear branch table %s: %w", t, err)
+	for _, stmt := range drops {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return Status{}, fmt.Errorf("event ledger: clear inherited schema (%s): %w", stmt, err)
 		}
 	}
 	for _, stmt := range append(statements(readFacingSchema), statements(privateSchema)...) {
@@ -287,21 +287,86 @@ WHERE m.id = 1 AND c.id = 1 AND p.id = 1`, head)).Scan(&st.LedgerID, &st.Format,
 	return st, nil
 }
 
-func listTables(ctx context.Context, q querier) ([]string, error) {
-	rows, err := q.QueryContext(ctx, "SHOW TABLES")
+// clearStatements orders the DROP statements that empty the branch of the
+// schema it inherited from its base commit (in a shallow clone, the real
+// Beads tables): views first, then each table only after every table whose
+// foreign keys reference it, so foreign key checks stay on. Triggers go with
+// their tables. A foreign key cycle between tables is refused.
+func clearStatements(ctx context.Context, q querier) ([]string, error) {
+	rows, err := q.QueryContext(ctx, "SHOW FULL TABLES")
 	if err != nil {
 		return nil, fmt.Errorf("event ledger: list tables: %w", err)
 	}
-	defer rows.Close()
-	var out []string
+	var views, tables []string
 	for rows.Next() {
-		var t string
-		if err := rows.Scan(&t); err != nil {
+		var name, kind string
+		if err := rows.Scan(&name, &kind); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		out = append(out, t)
+		if kind == "VIEW" {
+			views = append(views, name)
+		} else {
+			tables = append(tables, name)
+		}
 	}
-	return out, rows.Err()
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// referencedBy[t] = tables (other than t) whose foreign keys reference t.
+	referencedBy := map[string]map[string]bool{}
+	fks, err := q.QueryContext(ctx, `SELECT TABLE_NAME, REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE
+WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL`)
+	if err != nil {
+		return nil, fmt.Errorf("event ledger: list foreign keys: %w", err)
+	}
+	for fks.Next() {
+		var child, parent string
+		if err := fks.Scan(&child, &parent); err != nil {
+			_ = fks.Close()
+			return nil, err
+		}
+		if child == parent {
+			continue
+		}
+		if referencedBy[parent] == nil {
+			referencedBy[parent] = map[string]bool{}
+		}
+		referencedBy[parent][child] = true
+	}
+	_ = fks.Close()
+	if err := fks.Err(); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, v := range views {
+		out = append(out, "DROP VIEW `"+v+"`")
+	}
+	dropped := map[string]bool{}
+	for len(dropped) < len(tables) {
+		progress := false
+		for _, t := range tables {
+			if dropped[t] {
+				continue
+			}
+			ready := true
+			for child := range referencedBy[t] {
+				if !dropped[child] {
+					ready = false
+					break
+				}
+			}
+			if ready {
+				out = append(out, "DROP TABLE `"+t+"`")
+				dropped[t], progress = true, true
+			}
+		}
+		if !progress {
+			return nil, fmt.Errorf("event ledger: inherited tables have a foreign key cycle; refusing to clear branch %s", Branch)
+		}
+	}
+	return out, nil
 }
 
 // tablesAsOf lists the tables of one immutable revision. A query failure is
