@@ -31,7 +31,13 @@ type Status struct {
 	// completely applied; zero when no plan is pending.
 	PlanItems int64
 	PlanPos   int64
-	Head      string
+	// PlanVerified: the pending plan ends at a certified capture marker, so
+	// completing it advances CaptureBoundary.
+	PlanVerified bool
+	// PublicationInProgress: the next plan item is a publication whose
+	// native additions are partly committed.
+	PublicationInProgress bool
+	Head                  string
 }
 
 // session is one pinned connection. Its session state (current database,
@@ -113,8 +119,8 @@ type querier interface {
 
 // Init creates the ledger branch with a fresh identity. It is idempotent for
 // an initialized ledger and never resets one. A branch left by an interrupted
-// Init (a parentless head without ledger tables) is completed; any other
-// existing branch of that name is refused.
+// Init (still at main's root commit, with a clean working set) is completed;
+// any other existing branch of that name is refused untouched.
 func Init(ctx context.Context, db *sql.DB, database string) (Status, error) {
 	s, err := openSession(ctx, db, database)
 	if err != nil {
@@ -142,11 +148,11 @@ func Init(ctx context.Context, db *sql.DB, database string) (Status, error) {
 		if err := s.conn.QueryRowContext(ctx, "SELECT DOLT_HASHOF(?)", Branch).Scan(&head); err != nil {
 			return Status{}, fmt.Errorf("event ledger: read branch head: %w", err)
 		}
-		parents, err := commitParents(ctx, s.conn, head)
+		root, err := sourceRoot(ctx, s.conn)
 		if err != nil {
 			return Status{}, err
 		}
-		if len(parents) != 0 {
+		if head != root {
 			return Status{}, fmt.Errorf("event ledger: branch %s exists but is not an event ledger; refusing to modify it", Branch)
 		}
 	} else {
@@ -161,8 +167,12 @@ func Init(ctx context.Context, db *sql.DB, database string) (Status, error) {
 	if err := s.useLedger(ctx); err != nil {
 		return Status{}, err
 	}
-	if _, err := s.conn.ExecContext(ctx, "CALL DOLT_RESET('--hard')"); err != nil {
-		return Status{}, fmt.Errorf("event ledger: reset: %w", err)
+	var dirty int
+	if err := s.conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM dolt_status").Scan(&dirty); err != nil {
+		return Status{}, fmt.Errorf("event ledger: branch status: %w", err)
+	}
+	if dirty != 0 {
+		return Status{}, fmt.Errorf("event ledger: branch %s has uncommitted changes that are not ledger work; refusing to modify it", Branch)
 	}
 	tables, err := listTables(ctx, s.conn)
 	if err != nil {
@@ -190,7 +200,7 @@ func Init(ctx context.Context, db *sql.DB, database string) (Status, error) {
 	}{
 		{"INSERT INTO ledger_meta (id, ledger_id, format, zero_entry_id) VALUES (1, ?, ?, ?)", []any{uuid.NewString(), Format, zero}},
 		{"INSERT INTO ledger_checkpoint (id, through_commit, last_seq, last_entry_id, capture_boundary, history_gap) VALUES (1, NULL, 0, ?, NULL, FALSE)", []any{zero}},
-		{"INSERT INTO ledger_capture (id, plan_items, plan_pos, last_ordinal) VALUES (1, 0, 0, 0)", nil},
+		{"INSERT INTO ledger_capture (id, plan_verified, plan_items, plan_pos, last_ordinal) VALUES (1, FALSE, 0, 0, 0)", nil},
 	} {
 		if _, err := tx.ExecContext(ctx, stmt.q, stmt.args...); err != nil {
 			return Status{}, fmt.Errorf("event ledger: seed: %w", err)
@@ -240,11 +250,11 @@ func readStatus(ctx context.Context, q querier) (Status, error) {
 	var through, boundary, planBoundary sql.NullString
 	err = q.QueryRowContext(ctx, fmt.Sprintf(`SELECT m.ledger_id, m.format, m.zero_entry_id,
   c.through_commit, c.last_seq, c.last_entry_id, c.capture_boundary, c.history_gap,
-  p.plan_boundary, p.plan_items, p.plan_pos
+  p.plan_boundary, p.plan_items, p.plan_pos, p.plan_verified, p.pub_ordinal IS NOT NULL
 FROM ledger_meta AS OF '%[1]s' AS m, ledger_checkpoint AS OF '%[1]s' AS c, ledger_capture AS OF '%[1]s' AS p
 WHERE m.id = 1 AND c.id = 1 AND p.id = 1`, head)).Scan(&st.LedgerID, &st.Format, &st.ZeroEntryID,
 		&through, &st.LastSeq, &st.LastEntryID, &boundary, &st.HistoryGap,
-		&planBoundary, &st.PlanItems, &st.PlanPos)
+		&planBoundary, &st.PlanItems, &st.PlanPos, &st.PlanVerified, &st.PublicationInProgress)
 	if err != nil {
 		return Status{}, fmt.Errorf("%w: read committed ledger state: %v", ErrUnavailable, err)
 	}
@@ -319,20 +329,22 @@ func splitParents(s string) []string {
 	return out
 }
 
-// sourceRoot is the parentless commit main's history starts from; the
-// ledger branch starts there so it shares no table content with main.
+// sourceRoot is the commit the ledger branch starts from: main's parentless
+// root, or in a shallow clone the oldest available commit of main's history.
+// Init replaces every table on the branch, so it shares no content with main.
 func sourceRoot(ctx context.Context, q querier) (string, error) {
 	rows, err := q.QueryContext(ctx, "SELECT commit_hash, parents FROM dolt_log('"+SourceBranch+"', '--parents')")
 	if err != nil {
 		return "", fmt.Errorf("event ledger: read %s history: %w", SourceBranch, err)
 	}
 	defer rows.Close()
-	root := ""
+	root, oldest := "", ""
 	for rows.Next() {
 		var h, parents string
 		if err := rows.Scan(&h, &parents); err != nil {
 			return "", err
 		}
+		oldest = h
 		if len(splitParents(parents)) == 0 {
 			root = h
 		}
@@ -341,7 +353,10 @@ func sourceRoot(ctx context.Context, q querier) (string, error) {
 		return "", err
 	}
 	if root == "" {
-		return "", fmt.Errorf("event ledger: %s has no root commit", SourceBranch)
+		root = oldest
+	}
+	if root == "" {
+		return "", fmt.Errorf("event ledger: %s has no history", SourceBranch)
 	}
 	return root, nil
 }

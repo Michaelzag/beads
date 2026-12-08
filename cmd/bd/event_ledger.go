@@ -49,9 +49,10 @@ committed ledger snapshots.
   follow    run catch-up continuously; the recovery authority for all publications
   status    show the committed ledger checkpoint
 
-Successful bd writes also attempt one bounded, non-blocking catch-up batch
-after publishing. That is only an accelerator: run 'follow' (or 'catch-up')
-to capture every publication, including writes made outside bd.`,
+After publishing, successful bd writes also apply at most one small,
+non-blocking batch of a capture plan the follower has already committed. That
+is only an accelerator and never captures by itself: run 'follow' (or
+'catch-up') to capture every publication, including writes made outside bd.`,
 }
 
 var eventLedgerInitCmd = &cobra.Command{
@@ -138,7 +139,7 @@ func printEventLedgerStatus(st eventledger.Status) {
 	fmt.Printf("  last seq %d entry %s\n", st.LastSeq, st.LastEntryID)
 	fmt.Printf("  through %s, capture boundary %s, history gap %v\n", orDash(st.ThroughCommit), orDash(st.CaptureBoundary), st.HistoryGap)
 	if st.PlanItems > 0 {
-		fmt.Printf("  pending plan %d/%d\n", st.PlanPos, st.PlanItems)
+		fmt.Printf("  pending plan %d/%d (certified marker %v, publication in progress %v)\n", st.PlanPos, st.PlanItems, st.PlanVerified, st.PublicationInProgress)
 	}
 }
 

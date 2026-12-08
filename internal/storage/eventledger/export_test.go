@@ -7,3 +7,11 @@ func SetFault(f func(point string) error) (restore func()) {
 	fault = f
 	return func() { fault = old }
 }
+
+// SetFollowerBatchEvents lowers the follower's per-batch native entry budget
+// so the contract test can split one publication across batches.
+func SetFollowerBatchEvents(n int) (restore func()) {
+	old := followerBatchEvents
+	followerBatchEvents = n
+	return func() { followerBatchEvents = old }
+}

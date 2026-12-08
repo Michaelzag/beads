@@ -27,15 +27,27 @@ func rowsOldestFirst(pairs ...string) []reflogRow {
 	return out
 }
 
+// render writes a window's steps as heads and "GAP", space separated.
+func render(w window) string {
+	var out []string
+	for _, s := range w.Steps {
+		if s.Gap != "" {
+			out = append(out, "GAP")
+		} else {
+			out = append(out, s.Head)
+		}
+	}
+	return strings.Join(out, " ")
+}
+
 func TestAnalyzeWindow(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		rows      []reflogRow
 		boundary  string
 		marker    string
-		wantHeads []string
-		wantLost  bool
-		wantInit  bool
+		want      string
+		certified bool
 		wantErr   error
 		errText   string
 	}{
@@ -44,41 +56,38 @@ func TestAnalyzeWindow(t *testing.T) {
 			rows:      rowsOldestFirst("main:r", "ledger:L0", "ledger:B", "main:a", "ledger:x", "main:b", "side:s", "ledger:M", "main:late"),
 			boundary:  "B",
 			marker:    "M",
-			wantHeads: []string{"a", "b"},
+			want:      "a b",
+			certified: true,
 		},
 		{
-			name:      "initial capture starts at the oldest retained main state",
-			rows:      rowsOldestFirst("main:r", "main:a", "ledger:L0", "ledger:M"),
-			marker:    "M",
-			wantHeads: []string{"r", "a"},
-			wantInit:  true,
+			name:   "initial capture gaps before the oldest retained main state",
+			rows:   rowsOldestFirst("main:r", "main:a", "ledger:L0", "ledger:M"),
+			marker: "M",
+			want:   "GAP r a",
 		},
 		{
-			name:      "boundary evicted from the ring is loss",
-			rows:      rowsOldestFirst("main:c", "ledger:L5", "main:d", "ledger:M"),
-			boundary:  "B",
-			marker:    "M",
-			wantHeads: []string{"c", "d"},
-			wantLost:  true,
+			name:     "boundary evicted from the ring is loss",
+			rows:     rowsOldestFirst("main:c", "ledger:L5", "main:d", "ledger:M"),
+			boundary: "B",
+			marker:   "M",
+			want:     "GAP c d",
 		},
 		{
-			name:      "boundary surviving only as a first-observed state is loss",
-			rows:      rowsOldestFirst("ledger:B", "main:c", "ledger:M"),
-			boundary:  "B",
-			marker:    "M",
-			wantHeads: []string{"c"},
-			wantLost:  true,
+			name:     "boundary surviving only as a first-observed state is loss",
+			rows:     rowsOldestFirst("ledger:B", "main:c", "ledger:M"),
+			boundary: "B",
+			marker:   "M",
+			want:     "GAP c",
 		},
 		{
-			name:      "boundary observed twice is ambiguous loss",
-			rows:      rowsOldestFirst("ledger:L0", "ledger:B", "main:a", "ledger:B", "main:b", "ledger:M"),
-			boundary:  "B",
-			marker:    "M",
-			wantHeads: []string{"a", "b"},
-			wantLost:  true,
+			name:     "boundary observed twice is ambiguous loss",
+			rows:     rowsOldestFirst("ledger:L0", "ledger:B", "main:a", "ledger:B", "main:b", "ledger:M"),
+			boundary: "B",
+			marker:   "M",
+			want:     "GAP a b",
 		},
 		{
-			name:     "marker without retained predecessor is retried",
+			name:     "marker without retained predecessor is uncertified",
 			rows:     rowsOldestFirst("main:a", "ledger:M"),
 			boundary: "B",
 			marker:   "M",
@@ -92,23 +101,25 @@ func TestAnalyzeWindow(t *testing.T) {
 			errText:  "another writer",
 		},
 		{
-			name:     "missing marker is refused",
+			name:     "missing marker",
 			rows:     rowsOldestFirst("ledger:L0", "main:a"),
 			boundary: "L0",
 			marker:   "M",
-			errText:  "absent",
+			wantErr:  errMarkerAbsent,
 		},
 		{
-			name:     "quiet certified interval proves no change",
-			rows:     rowsOldestFirst("main:a", "ledger:L0", "ledger:B", "ledger:x"),
-			boundary: "B",
-			wantErr:  errNoChange,
+			name:      "quiet certified interval proves no change",
+			rows:      rowsOldestFirst("main:a", "ledger:L0", "ledger:B", "ledger:x"),
+			boundary:  "B",
+			wantErr:   errNoChange,
+			certified: true,
 		},
 		{
 			name:      "main moved after a certified boundary",
 			rows:      rowsOldestFirst("ledger:L0", "ledger:B", "ledger:x", "main:a"),
 			boundary:  "B",
-			wantHeads: []string{"a"},
+			want:      "a",
+			certified: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -127,8 +138,37 @@ func TestAnalyzeWindow(t *testing.T) {
 			case err != nil:
 				t.Fatalf("unexpected error: %v", err)
 			}
-			if !slices.Equal(w.Heads, tc.wantHeads) || w.Lost != tc.wantLost || w.Initial != tc.wantInit {
-				t.Fatalf("window = %+v, want heads %v lost %v initial %v", w, tc.wantHeads, tc.wantLost, tc.wantInit)
+			if got := render(w); got != tc.want || w.Certified != tc.certified {
+				t.Fatalf("window = %q certified %v, want %q certified %v", got, w.Certified, tc.want, tc.certified)
+			}
+		})
+	}
+}
+
+// TestReconcile keeps transitions a certified first observation proved when
+// the ring evicts the boundary before the marker snapshot.
+func TestReconcile(t *testing.T) {
+	r1 := rowsOldestFirst("ledger:L0", "ledger:B", "main:a", "ledger:A", "main:b")
+	w1, err := analyzeWindow(r1, "B", "")
+	if err != nil || !w1.Certified {
+		t.Fatalf("first observation: %+v %v", w1, err)
+	}
+	for _, tc := range []struct {
+		name string
+		r2   []reflogRow
+		want string
+	}{
+		{"boundary still retained", rowsOldestFirst("ledger:L0", "ledger:B", "main:a", "ledger:A", "main:b", "main:c", "ledger:M"), "a b c"},
+		{"anchor proves the overlap", rowsOldestFirst("main:x", "ledger:L9", "ledger:A", "main:b", "main:c", "ledger:M"), "a b c"},
+		{"overlap unprovable", rowsOldestFirst("ledger:A", "main:b", "main:c", "ledger:M"), "a b GAP b c"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, err := reconcile(w1, r1, tc.r2, "B", "M", "A")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := render(w); got != tc.want {
+				t.Fatalf("reconciled = %q, want %q", got, tc.want)
 			}
 		})
 	}

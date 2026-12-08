@@ -3,21 +3,16 @@ package eventledger
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 const (
 	defaultBatchSize = 200
 	followerLockWait = 30 * time.Second
-	// notifyBatchSize bounds the work a managed writer does after its own
-	// publication: one batch, then the rest is left to the follower.
+	// notifyBatchSize and notifyBatchEvents bound the work a managed writer
+	// does after its own publication: one small batch of an existing plan.
 	notifyBatchSize = 50
-	markerAttempts  = 3
-	planInsertChunk = 500
 )
 
 // Options bound a catch-up run.
@@ -50,10 +45,11 @@ func CatchUp(ctx context.Context, db *sql.DB, database string, opts Options) (Re
 }
 
 // Notify is the managed post-publication accelerator. It never waits for the
-// indexer lock, does nothing until the initial capture has completed (so an
-// initial backfill never runs on a writer's path), and applies at most one
-// batch. Its failure never means the writer's publication failed: the
-// follower's CatchUp recovers everything it did not do.
+// indexer lock and never observes the source or plans a capture: it applies
+// at most one small, event-bounded batch of a capture plan the follower has
+// already committed, and only after the initial capture has completed. Its
+// failure never means the writer's publication failed: the follower's
+// CatchUp recovers everything it did not do.
 func Notify(ctx context.Context, db *sql.DB, database string) (Result, error) {
 	return run(ctx, db, database, Options{BatchSize: notifyBatchSize}, true)
 }
@@ -78,9 +74,23 @@ func Follow(ctx context.Context, db *sql.DB, database string, interval time.Dura
 	}
 }
 
+func notifySkip(st Status) string {
+	switch {
+	case st.CaptureBoundary == "":
+		return "initial capture not complete"
+	case st.PlanItems == 0:
+		return "no pending capture plan"
+	}
+	return ""
+}
+
 func run(ctx context.Context, db *sql.DB, database string, opts Options, notify bool) (Result, error) {
 	if opts.BatchSize <= 0 {
 		opts.BatchSize = defaultBatchSize
+	}
+	budget := followerBatchEvents
+	if notify {
+		budget = notifyBatchEvents
 	}
 	var res Result
 	s, err := openSession(ctx, db, database)
@@ -105,8 +115,7 @@ func run(ctx context.Context, db *sql.DB, database string, opts Options, notify 
 		if err != nil {
 			return res, err
 		}
-		if committed.CaptureBoundary == "" {
-			res.Skipped = "initial capture not complete"
+		if res.Skipped = notifySkip(committed); res.Skipped != "" {
 			return res, nil
 		}
 		wait = 0
@@ -121,6 +130,18 @@ func run(ctx context.Context, db *sql.DB, database string, opts Options, notify 
 			return res, nil
 		}
 		return res, fmt.Errorf("event ledger: indexer lock busy")
+	}
+	// Under the lock, the committed head must be this database's ledger
+	// (metadata, format and producer state) before any working set is
+	// discarded: a missing, uncertain or foreign branch is never reset.
+	committed, err := readStatus(ctx, s.conn)
+	if err != nil {
+		return res, err
+	}
+	if notify {
+		if res.Skipped = notifySkip(committed); res.Skipped != "" {
+			return res, nil
+		}
 	}
 	if err := s.useLedger(ctx); err != nil {
 		return res, fmt.Errorf("%w: %v", ErrUnavailable, err)
@@ -139,23 +160,23 @@ func run(ctx context.Context, db *sql.DB, database string, opts Options, notify 
 	// interrupted plan's marker. A notification applies one batch only.
 	for {
 		if st.planBoundary == "" {
-			if res.Captured || (notify && res.Batches > 0) {
+			if notify || res.Captured {
 				break
 			}
-			quiet, err := unchanged(ctx, s.conn, st)
+			quiet, prior, err := quietCheck(ctx, s.conn, st)
 			if err != nil {
 				return res, err
 			}
 			if quiet {
 				break
 			}
-			if err := capture(ctx, s.conn, &st); err != nil {
+			if err := capture(ctx, s.conn, &st, prior); err != nil {
 				return res, err
 			}
 			res.Captured = true
 			continue
 		}
-		counts, err := applyBatch(ctx, s.conn, &st, opts.BatchSize)
+		counts, err := applyBatch(ctx, s.conn, &st, opts.BatchSize, budget)
 		if err != nil {
 			return res, err
 		}
@@ -171,109 +192,4 @@ func run(ctx context.Context, db *sql.DB, database string, opts Options, notify 
 	res.PlanPending = st.planBoundary != ""
 	res.Status, err = readStatus(ctx, s.conn)
 	return res, err
-}
-
-// unchanged proves, from one reflog snapshot, that main has not moved since
-// the completed boundary, so no marker or plan commit is needed.
-func unchanged(ctx context.Context, q querier, st state) (bool, error) {
-	if st.boundary == "" {
-		return false, nil
-	}
-	rows, err := readReflog(ctx, q)
-	if err != nil {
-		return false, err
-	}
-	if _, err := analyzeWindow(rows, st.boundary, ""); !errors.Is(err, errNoChange) {
-		return false, nil
-	}
-	var head string
-	if err := q.QueryRowContext(ctx, "SELECT DOLT_HASHOF(?)", SourceBranch).Scan(&head); err != nil {
-		return false, fmt.Errorf("event ledger: read %s head: %w", SourceBranch, err)
-	}
-	return head == st.through, nil
-}
-
-// capture commits a fresh unique marker on the ledger branch, reads one
-// ordered reflog snapshot, and commits the exact plan for the interval
-// between the completed boundary and that marker before any of it is
-// applied.
-func capture(ctx context.Context, conn *sql.Conn, st *state) error {
-	for range markerAttempts {
-		if _, err := conn.ExecContext(ctx, "UPDATE ledger_capture SET marker_id = ? WHERE id = 1", uuid.NewString()); err != nil {
-			return fmt.Errorf("event ledger: write capture marker: %w", err)
-		}
-		marker, err := commit(ctx, conn, "event ledger: capture marker")
-		if err != nil {
-			return err
-		}
-		rows, err := readReflog(ctx, conn)
-		if err != nil {
-			return err
-		}
-		w, err := analyzeWindow(rows, st.boundary, marker)
-		if errors.Is(err, errMarkerUncertified) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		items, err := buildPlan(ctx, conn, st.through, st.lastOrdinal > 0, w, st.boundary)
-		if err != nil {
-			return err
-		}
-		return persistPlan(ctx, conn, st, marker, items)
-	}
-	return fmt.Errorf("event ledger: capture marker transition not observable after %d attempts", markerAttempts)
-}
-
-func persistPlan(ctx context.Context, conn *sql.Conn, st *state, marker string, items []planItem) error {
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM ledger_plan"); err != nil {
-		return fmt.Errorf("event ledger: clear plan: %w", err)
-	}
-	msg := fmt.Sprintf("event ledger: capture boundary %s, no new publications", marker)
-	if len(items) == 0 {
-		if _, err := tx.ExecContext(ctx, "UPDATE ledger_checkpoint SET capture_boundary = ? WHERE id = 1", marker); err != nil {
-			return fmt.Errorf("event ledger: advance boundary: %w", err)
-		}
-	} else {
-		for start := 0; start < len(items); start += planInsertChunk {
-			chunk := items[start:min(start+planInsertChunk, len(items))]
-			q := "INSERT INTO ledger_plan (pos, kind, commit_hash, parent_hash, note) VALUES "
-			args := make([]any, 0, 5*len(chunk))
-			for i, it := range chunk {
-				if i > 0 {
-					q += ", "
-				}
-				q += "(?, ?, ?, ?, ?)"
-				args = append(args, it.Pos, it.Kind, nullString(it.Commit), nullString(it.Parent), nullString(it.Note))
-			}
-			if _, err := tx.ExecContext(ctx, q, args...); err != nil {
-				return fmt.Errorf("event ledger: write plan: %w", err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx, "UPDATE ledger_capture SET plan_boundary = ?, plan_items = ?, plan_pos = 0 WHERE id = 1", marker, len(items)); err != nil {
-			return fmt.Errorf("event ledger: record plan: %w", err)
-		}
-		msg = fmt.Sprintf("event ledger: capture plan for boundary %s (%d items)", marker, len(items))
-	}
-	if err := injectFault("before-plan-commit"); err != nil {
-		return err
-	}
-	if _, err := commit(ctx, tx, msg); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("event ledger: commit plan: %w", err)
-	}
-	if len(items) == 0 {
-		st.boundary = marker
-	} else {
-		st.planBoundary, st.planItems, st.planPos = marker, int64(len(items)), 0
-	}
-	return nil
 }

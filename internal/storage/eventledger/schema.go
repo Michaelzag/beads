@@ -36,6 +36,7 @@ const (
 	kindGap           = "gap"
 	kindDiscontinuity = "discontinuity"
 	kindPublication   = "publication" // plan items only
+	kindAdvance       = "advance"     // plan items only: main advanced to a published commit
 
 	noteLimit = 512
 )
@@ -122,17 +123,24 @@ CREATE TABLE ledger_publications (
 
 // privateSchema is producer-owned capture state. Readers never use it.
 //
-// ledger_capture holds the last marker written, the pending plan's boundary
-// marker commit and consumed position, the publication ordinal counter and
-// the open certified first-parent run. ledger_plan is the exact ordered plan
-// for the pending interval.
+// ledger_capture holds the last marker written; the pending plan's end
+// marker, whether that marker was certified (only a certified marker becomes
+// the public capture_boundary), and its consumed position; the in-progress
+// publication of the next plan item (ordinal, last native UUID consumed and
+// first seq) when a large publication spans batches; the publication ordinal
+// counter; and the open certified first-parent run. ledger_plan is the exact
+// ordered plan for the pending interval.
 const privateSchema = `
 CREATE TABLE ledger_capture (
   id TINYINT NOT NULL PRIMARY KEY,
   marker_id CHAR(36) NULL,
   plan_boundary CHAR(32) NULL,
+  plan_verified BOOLEAN NOT NULL,
   plan_items BIGINT NOT NULL,
   plan_pos BIGINT NOT NULL,
+  pub_ordinal BIGINT NULL,
+  pub_after CHAR(36) NULL,
+  pub_first_seq BIGINT NULL,
   last_ordinal BIGINT NOT NULL,
   run_id CHAR(36) NULL,
   run_tip CHAR(32) NULL,
